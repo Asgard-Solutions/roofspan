@@ -121,6 +121,8 @@ class FakeOps:
             if self.fail.get("msi"):
                 return 1603
             self.installed = {"product_code": "{NEW}", "version": NEW}
+            if not self.fail.get("no_broker"):
+                self.services["RoofSpanUpdateBroker"] = "stopped"   # on-demand service: registered, not running
         elif args[0] == "/x":
             self.installed = None
         elif args[0] == "/i":
@@ -131,7 +133,8 @@ class FakeOps:
         return dict(self.installed) if self.installed else None
 
     def msi_properties(self, path):
-        return {"ProductCode": "{PREV}", "ProductVersion": PREV, "cabinets_present": True}
+        return {"ProductCode": "{PREV}", "ProductVersion": PREV, "UpgradeCode": "{2B4DB236-63E2-4924-BC45-26B2EDE6D96F}",
+                "embedded_cabinets": ["#cab1.cab"], "external_cabinets": [], "cabinets_present": True}
 
     def package_cache_candidates(self, product):
         return [str(self.prev_msi)]
@@ -251,7 +254,7 @@ def test_forced_migration_failure_restores_schema_data_config_and_version(env, t
     assert c.run(str(tmp_path / "new.msi"), NEW) == "ROLLED_BACK"
     assert _snapshot() == before                                       # schema + data + revision restored
     assert (data / "config" / "roofspan.env").read_text() == cfg       # configuration restored byte-for-byte
-    assert ops.installed["version"] == PREV and all(ops.services[s] == "running" for s in ops.services)
+    assert ops.installed["version"] == PREV and all(v == "running" for s, v in ops.services.items() if s != "RoofSpanUpdateBroker")
     st = json.loads((data / "upgrade" / "state.json").read_text())
     assert st["health_previous"]["api_health"] == "ok" and "RESTORING" in [h["state"] for h in st["history"]]
     with _cx("postgres") as cx:
@@ -296,3 +299,17 @@ def test_interrupted_upgrade_resumes_into_recovery_idempotently(env, tmp_path):
     ops.fail.pop("crash_after_migration")
     assert c.run(str(tmp_path / "new.msi"), NEW) == "COMPLETE"          # later attempt: new backup folder
     assert (first_backup / "manifest.json").read_bytes() == manifest_bytes
+
+
+def test_missing_update_broker_after_install_triggers_recovery(env, tmp_path):
+    c, ops, data, cfg = env(no_broker=True)
+    before = _snapshot()
+    assert c.run(str(tmp_path / "new.msi"), NEW) == "ROLLED_BACK"
+    assert "RoofSpanUpdateBroker" in c.st["error"]
+    assert _snapshot() == before and ops.installed["version"] == PREV
+
+
+def test_successful_upgrade_checks_update_broker(env, tmp_path):
+    c, ops, data, cfg = env()
+    assert c.run(str(tmp_path / "new.msi"), NEW) == "COMPLETE"
+    assert c.st["health_new"]["update_broker"] == "registered"

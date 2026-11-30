@@ -17,7 +17,7 @@ a = Analysis(
     binaries=[],
     datas=[],
     hiddenimports=["build_identity", "_roofspan_build_identity", "db_bootstrap", "upgrade.coordinator",
-                   "upgrade.pgops", "upgrade.winops", "psycopg", "psycopg_binary"] + PYWIN32,
+                   "upgrade.pgops", "upgrade.winops", "upgrade.msiapi", "upgrade.previous_msi", "psycopg", "psycopg_binary"] + PYWIN32,
     runtime_hooks=RUNTIME_HOOKS,
     excludes=[],
     noarchive=False,

@@ -1,0 +1,99 @@
+<#
+  RoofSpan Office - READ-ONLY Windows Installer upgrade diagnostic (Windows PowerShell 5.1+).
+
+  Needs no Python, Git, repository, D: drive or elevation. Changes nothing: it only reads Windows Installer
+  registration and opens candidate MSI files read-only. Reports what the 0.5.0 upgrade coordinator checks:
+  the installed RoofSpan Office product (by UpgradeCode) and which cached full MSI is valid for recovery.
+
+  Copy this file anywhere (e.g. a USB stick) and run:
+    powershell -NoProfile -ExecutionPolicy Bypass -File .\Get-RoofSpanUpgradeDiagnostic.ps1
+    ... -PreviousMsi "C:\path\RoofSpanOffice-0.4.8.msi"      (check a specific PREVIOUSMSI instead)
+    ... -OutFile "$env:USERPROFILE\Desktop\roofspan-upgrade-diagnostic.json"
+
+  The compiled coordinator offers the same report:  roofspan-upgrade.exe diagnose [--previous-msi <path>]
+#>
+param([string]$PreviousMsi = "", [string]$OutFile = "")
+$ErrorActionPreference = "Stop"
+$UpgradeCode = "{2B4DB236-63E2-4924-BC45-26B2EDE6D96F}"
+$wi = New-Object -ComObject WindowsInstaller.Installer
+# RelatedProducts / ProductInfo / Record.StringData are parameterized PROPERTIES: GetProperty, not InvokeMethod.
+function Get-Prop($Obj, [string]$Name, [object[]]$ArgList) { $Obj.GetType().InvokeMember($Name, "GetProperty", $null, $Obj, $ArgList) }
+function Call($Obj, [string]$Name, [object[]]$ArgList) { $Obj.GetType().InvokeMember($Name, "InvokeMethod", $null, $Obj, $ArgList) }
+
+function Get-MsiRows([string]$Path, [string]$Sql) {
+  $db = Call $wi "OpenDatabase" @($Path, 0)
+  $view = Call $db "OpenView" @($Sql)
+  Call $view "Execute" $null | Out-Null
+  $rows = @()
+  while ($rec = Call $view "Fetch" $null) { $rows += [string](Get-Prop $rec "StringData" @(1)) }
+  Call $view "Close" $null | Out-Null
+  [System.Runtime.InteropServices.Marshal]::ReleaseComObject($view) | Out-Null
+  [System.Runtime.InteropServices.Marshal]::ReleaseComObject($db) | Out-Null
+  return ,$rows
+}
+
+function Test-Candidate($Prev, [string]$Path) {
+  $r = [ordered]@{ path = $Path; ok = $false; reason = "" }
+  if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { $r.reason = "file not found"; return $r }
+  try {
+    $p = @{}
+    foreach ($n in "ProductCode", "ProductVersion", "UpgradeCode") {
+      $p[$n] = (Get-MsiRows $Path "SELECT ``Value`` FROM ``Property`` WHERE ``Property``='$n'") | Select-Object -First 1
+    }
+    $cabs = @(Get-MsiRows $Path "SELECT ``Cabinet`` FROM ``Media``" | Where-Object { $_ })
+    $streams = @(Get-MsiRows $Path "SELECT ``Name`` FROM ``_Streams``")
+  } catch { $r.reason = "cannot be read as an MSI: $($_.Exception.Message)"; return $r }
+  $embedded = @($cabs | Where-Object { $_.StartsWith("#") })
+  $external = @($cabs | Where-Object { -not $_.StartsWith("#") })
+  $r.product_code = $p.ProductCode; $r.product_version = $p.ProductVersion; $r.upgrade_code = $p.UpgradeCode
+  $r.embedded_cabinets = $embedded; $r.size = (Get-Item -LiteralPath $Path).Length
+  if ($p.UpgradeCode -ne $UpgradeCode) { $r.reason = "UpgradeCode $($p.UpgradeCode) is not RoofSpan Office" }
+  elseif ($p.ProductVersion -ne $Prev.version) { $r.reason = "version $($p.ProductVersion) is not the installed version $($Prev.version)" }
+  elseif ($p.ProductCode -ne $Prev.product_code) { $r.reason = "ProductCode $($p.ProductCode) is not the installed product" }
+  elseif ($external.Count) { $r.reason = "uses external cabinets" }
+  elseif (-not $embedded.Count) { $r.reason = "has no embedded cabinet (not a full MSI)" }
+  elseif (@($embedded | Where-Object { $streams -notcontains $_.Substring(1) }).Count) { $r.reason = "embedded cabinet streams are missing (stripped copy)" }
+  else { $r.ok = $true }
+  return $r
+}
+
+$report = [ordered]@{ tool = "Get-RoofSpanUpgradeDiagnostic"; read_only = $true; computer_os = [Environment]::OSVersion.VersionString
+  upgrade_code = $UpgradeCode; installed_products = @(); previous_msi = [ordered]@{ override = $PreviousMsi; selected = $null; candidates = @() }
+  errors = @(); ready_for_upgrade = $false }
+try {
+  foreach ($code in (Get-Prop $wi "RelatedProducts" @($UpgradeCode))) {
+    $info = [ordered]@{ product_code = $code; version = (Get-Prop $wi "ProductInfo" @($code, "VersionString")) }
+    foreach ($n in "InstallSource", "PackageName", "LastUsedSource", "LocalPackage") {
+      try { $info[$n] = Get-Prop $wi "ProductInfo" @($code, $n) } catch { $info[$n] = "" }
+    }
+    $report.installed_products += $info
+  }
+} catch { $report.errors += "installed product discovery: $($_.Exception.Message)" }
+
+if ($report.installed_products.Count -eq 1) {
+  $prev = $report.installed_products[0]
+  $cands = @()
+  if ($PreviousMsi) { $cands = @($PreviousMsi) } else {
+    if ($prev.InstallSource -and $prev.PackageName) { $cands += (Join-Path $prev.InstallSource $prev.PackageName) }
+    $last = ($prev.LastUsedSource -split ";")[-1]
+    if ($last -and $prev.PackageName) { $cands += (Join-Path $last $prev.PackageName) }
+    $root = Join-Path $env:ProgramData "Package Cache"
+    if (Test-Path $root) {
+      $dirs = Get-ChildItem $root -Directory | Sort-Object { -not $_.Name.EndsWith("-" + $prev.version) }, Name
+      foreach ($d in $dirs) { $cands += @(Get-ChildItem $d.FullName -File -Filter "RoofSpanOffice-*.msi" | Sort-Object Name | ForEach-Object FullName) }
+    }
+    $cands = @($cands | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -Unique)
+  }
+  foreach ($c in $cands) {
+    $r = Test-Candidate $prev $c
+    $report.previous_msi.candidates += $r
+    if ($r.ok) { $report.previous_msi.selected = $c; break }
+  }
+  if (-not $report.previous_msi.selected) { $report.errors += "no valid previous full MSI; rerun RoofSpanSetup.exe PREVIOUSMSI=<path to RoofSpanOffice-$($prev.version).msi>" }
+} elseif ($report.installed_products.Count -gt 1) { $report.errors += "more than one RoofSpan Office product is registered" }
+elseif (-not $report.errors.Count) { $report.errors += "RoofSpan Office is not installed" }
+$report.ready_for_upgrade = [bool]($report.installed_products.Count -eq 1 -and $report.previous_msi.selected)
+
+$json = $report | ConvertTo-Json -Depth 6
+if ($OutFile) { [System.IO.File]::WriteAllText($OutFile, $json) ; Write-Host "Report written to $OutFile" }
+$json

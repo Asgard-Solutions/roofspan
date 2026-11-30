@@ -31,7 +31,8 @@ from .pgops import (
     pg_bin_from_image_path,
     sha256_file,
 )
-from .winops import PG_SERVICE, SERVICES
+from . import previous_msi
+from .winops import BROKER_SERVICE, PG_SERVICE, SERVICES
 
 STATES = ("PREFLIGHT", "BACKING_UP", "BACKUP_VERIFIED", "SERVICES_STOPPED", "INSTALLING", "MIGRATING",
           "STARTING", "HEALTH_CHECKING", "COMPLETE", "RESTORING", "ROLLED_BACK", "FAILED")
@@ -243,17 +244,13 @@ class Coordinator:
         self.store.save(self.st, "preflight ok")
 
     def _previous_msi(self, prev: dict, override: str | None) -> str:
-        candidates = [override] if override else self.ops.package_cache_candidates(prev)
-        for c in candidates:
-            if not c or not os.path.isfile(c):
-                continue
-            p = self.ops.msi_properties(c)
-            if p.get("ProductCode") == prev["product_code"] and p.get("ProductVersion") == prev["version"] \
-                    and p.get("cabinets_present"):
-                return c
-        raise UpgradeError("the previous RoofSpan Office installer package (full MSI) is not available; rerun "
-                           "RoofSpanSetup.exe with PREVIOUSMSI=<path to RoofSpanOffice-"
-                           f"{prev['version']}.msi>")
+        path, report = previous_msi.select(self.ops, prev, override)
+        self.st["previous_msi_discovery"] = [{k: r.get(k) for k in ("path", "ok", "reason")} for r in report]
+        for r in report:
+            self.log.info("previous MSI candidate %s: %s", r["path"], "selected" if r["ok"] else r["reason"])
+        if not path:
+            raise UpgradeError(previous_msi.failure_message(prev, report, override))
+        return path
 
     # -- BACKING_UP / BACKUP_VERIFIED ------------------------------------------------------------------------
     def _backup(self) -> None:
@@ -382,6 +379,9 @@ class Coordinator:
             if f"licensing_software_version={version}" not in text:
                 raise UpgradeError("licensing did not initialize with the new version")
             checks["licensing"] = "ok"
+            if self.ops.service_status(BROKER_SERVICE) is None:
+                raise UpgradeError(f"{BROKER_SERVICE} is not registered (on-demand update broker)")
+            checks["update_broker"] = "registered"
         self.ops.start_service("RoofSpanRelayConnector")
         time.sleep(15)
         if self.ops.service_status("RoofSpanRelayConnector") != "running":
