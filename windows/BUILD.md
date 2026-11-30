@@ -387,7 +387,12 @@ start time. This fixture is not a release artifact; consult the CI result for th
     - running dependents match the stop order, and no other running service depends on a RoofSpan service.
 
     The same check is part of `diagnose`.
-  - **Protected folders:** `C:\ProgramData\RoofSpan\upgrade` (state and the boot-recovery executable) and `upgrade-backups` are owned by Administrators, with a protected DACL that only SYSTEM and Administrators can access. A boot resume refuses a `state.json` that is not owned by SYSTEM or Administrators.
+  - **Protected folders:** `C:\ProgramData\RoofSpan\upgrade` (state and the boot-recovery executable) and `upgrade-backups` are owned by Administrators, with a protected DACL that only SYSTEM and Administrators can access. Before any state is read or written, in both an upgrade run and a boot resume, anything under those folders is checked. A folder is moved aside to `<name>.untrusted-<UTC>` and never used, and fresh protected folders are created, if it:
+    - is a link or junction;
+    - contains a hard-linked file;
+    - is not owned by SYSTEM or Administrators.
+
+    A resume also refuses a state file that points outside its own folders. Allowed paths are: the backup folder (`upgrade-backups\<attempt>`), the configuration file, `identity\*`, and the previous MSI inside the backup. `state.json` is written through a temp file, and any existing temp file is removed first.
   - **Installer checks:**
     - The new MSI's ProductVersion and UpgradeCode are checked in preflight.
     - `msiexec` exit 1618 (another installation in progress) is retried.

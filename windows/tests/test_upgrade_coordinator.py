@@ -500,7 +500,7 @@ def test_resume_refuses_a_state_file_not_owned_by_system_or_administrators(env, 
     c, ops, data, cfg = env(untrusted_state=True)
     c.store.save({"attempt_id": "planted", "state": "RESTORING", "target_version": NEW}, "planted")
     # the untrusted tree is quarantined before anything is read, so there is nothing to resume
-    assert c.resume() == "NONE" and _msi_calls(ops) == []
+    assert c.resume() == "UNTRUSTED" and _msi_calls(ops) == []   # the fake never trusts the re-created folder either
     assert any(n.startswith("upgrade.untrusted-") for n in os.listdir(data))
 
 

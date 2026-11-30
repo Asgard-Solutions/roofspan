@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import datetime as _dt
 import json
+import re
 import os
 import secrets
 import shutil
@@ -202,15 +203,29 @@ class Coordinator:
     # -- entry points ------------------------------------------------------------------------------------
     def _untrusted_tree(self, path: str) -> str | None:
         """Why `path` (or anything under it) must not be trusted, or None. Links/junctions are never followed."""
-        for root, dirs, files in os.walk(path, followlinks=False):
-            for p in [root] + [os.path.join(root, n) for n in dirs + files]:
-                st = os.lstat(p)
-                if os.path.islink(p) or getattr(st, "st_file_attributes", 0) & 0x400:   # FILE_ATTRIBUTE_REPARSE_POINT
-                    return f"{p} is a link or junction"
-                if not os.path.isdir(p) and st.st_nlink > 1:
-                    return f"{p} is hard-linked"
-                if not self.ops.owner_trusted(p):
-                    return f"{p} is not owned by SYSTEM/Administrators"
+        def check(p):
+            st = os.lstat(p)
+            if os.path.islink(p) or getattr(st, "st_file_attributes", 0) & 0x400:   # FILE_ATTRIBUTE_REPARSE_POINT
+                return f"{p} is a link or junction"
+            if not os.path.isdir(p) and st.st_nlink > 1:
+                return f"{p} is hard-linked"
+            if not self.ops.owner_trusted(p):
+                return f"{p} is not owned by SYSTEM/Administrators"
+            return None
+
+        def fail(e):
+            raise e
+        try:
+            why = check(path)
+            if why or not os.path.isdir(path):
+                return why or f"{path} is not a folder"
+            for root, dirs, files in os.walk(path, onerror=fail, followlinks=False):
+                for p in [os.path.join(root, n) for n in dirs + files]:
+                    why = check(p)
+                    if why:
+                        return why
+        except OSError as e:   # anything that cannot be inspected is untrusted
+            return f"cannot inspect {path}: {e}"
         return None
 
     def _secure_state_dirs(self) -> None:
@@ -218,14 +233,26 @@ class Coordinator:
         (re)protect. Runs first in run() and resume() so no state is read from, or written into, an untrusted tree."""
         for name in ("upgrade", "upgrade-backups"):
             path = os.path.join(self.data_root, name)
-            if os.path.lexists(path):
-                why = self._untrusted_tree(path)
-                if why:
-                    aside = f"{path}.untrusted-{_dt.datetime.now(_dt.timezone.utc).strftime('%Y%m%d%H%M%S')}"
-                    self.log.warning("upgrade: %s; moving %s aside to %s and not using it", why, path, aside)
-                    os.rename(path, aside)   # renames the link/junction itself, never its target
-            os.makedirs(path, exist_ok=True)
-            self.ops.protect_directory(path)
+            for _ in range(3):
+                if os.path.lexists(path):
+                    why = self._untrusted_tree(path)
+                    if why:
+                        aside = (f"{path}.untrusted-{_dt.datetime.now(_dt.timezone.utc).strftime('%Y%m%d%H%M%S')}"
+                                 f"-{secrets.token_hex(3)}")
+                        self.log.warning("upgrade: %s; moving %s aside to %s and not using it", why, path, aside)
+                        try:
+                            os.rename(path, aside)   # renames the link/junction itself, never its target
+                        except OSError as e:
+                            raise UpgradeError(f"cannot move untrusted {path} aside: {e}") from None
+                        continue
+                os.makedirs(path, exist_ok=True)
+                self.ops.protect_directory(path)
+                # Re-check after protection (only administrators can add entries now): closes the
+                # check-then-create window in which a standard user could plant a child.
+                if not self._untrusted_tree(path):
+                    break
+            else:
+                raise UpgradeError(f"{path} could not be secured")
 
     def _state_paths_ok(self, st: dict) -> str | None:
         """Every path a recovery acts on must be one this coordinator would itself have chosen."""
@@ -242,16 +269,42 @@ class Coordinator:
                     and bdir and under(f["backup"], bdir)):
                 return f"file entry {f.get('path')} is outside the RoofSpan configuration/identity folders"
         prev = st.get("previous") or {}
-        if prev.get("msi") and not (bdir and under(prev["msi"], bdir)):
-            return f"previous MSI {prev['msi']} is outside the backup folder"
+        if prev.get("msi") and not (bdir and os.path.normcase(os.path.abspath(prev["msi"])) ==
+                                    os.path.normcase(os.path.abspath(os.path.join(bdir, "previous.msi")))):
+            return f"previous MSI {prev['msi']} is not the backup copy"
+        for d in st.get("databases") or []:
+            name = str(d.get("name"))
+            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,62}", name):
+                return f"database name {name!r} is not a valid identifier"
+            if d.get("file") and not (bdir and os.path.normcase(os.path.abspath(d["file"])) ==
+                                      os.path.normcase(os.path.abspath(os.path.join(bdir, f"{name}.dump")))):
+                return f"database dump {d['file']} is not this attempt's backup file"
+        pg = st.get("pg") or {}
+        if pg.get("bin_dir"):
+            expected = pg_bin_from_image_path(self.ops.service_image_path(PG_SERVICE) or "")
+            if os.path.normcase(os.path.abspath(pg["bin_dir"])) != os.path.normcase(os.path.abspath(expected)):
+                return f"PostgreSQL tools folder {pg['bin_dir']} is not the installed PostgreSQL service's"
         return None
 
+    def _secured(self) -> bool:
+        try:
+            self._secure_state_dirs()
+            return True
+        except (UpgradeError, OSError) as e:
+            self.log.error("upgrade: refusing to run: %s", e)
+            return False
+
     def run(self, new_msi: str, target_version: str, previous_msi: str | None = None) -> str:
-        self._secure_state_dirs()
+        if not self._secured():
+            return "UNTRUSTED"
         prior = self.store.load()
         if prior and prior["state"] not in TERMINAL:
             self.log.info("upgrade: recovering interrupted attempt %s before starting", prior["attempt_id"])
-            self.resume()
+            outcome = self.resume()
+            if outcome in ("UNTRUSTED", "FAILED"):
+                self.log.error("upgrade: interrupted attempt %s could not be recovered (%s); not starting a new one",
+                               prior["attempt_id"], outcome)
+                return outcome
         self.st = {"attempt_id": _dt.datetime.now(_dt.timezone.utc).strftime("%Y%m%d%H%M%S") + secrets.token_hex(2),
                    "target_version": target_version, "target_build_sha": build_identity.BUILD_SHA,
                    "new_msi": os.path.abspath(new_msi), "created_utc": _now()}
@@ -291,7 +344,8 @@ class Coordinator:
         return self.st["state"]
 
     def resume(self) -> str:
-        self._secure_state_dirs()
+        if not self._secured():
+            return "UNTRUSTED"
         st = self.store.load()
         if not st or st["state"] in TERMINAL:
             return st["state"] if st else "NONE"
@@ -525,12 +579,15 @@ class Coordinator:
             if self.ops.service_status(BROKER_SERVICE) is None:
                 raise UpgradeError(f"{BROKER_SERVICE} is not registered (on-demand update broker)")
             checks["update_broker"] = "registered"
-        if (self.st.get("services_before") or {}).get("RoofSpanRelayConnector") == "running" or new:
+        relay_before = (self.st.get("services_before") or {}).get("RoofSpanRelayConnector")
+        if relay_before == "running" or new:
             self._svc("start", "RoofSpanRelayConnector")
-        time.sleep(15)
-        if self.ops.service_status("RoofSpanRelayConnector") != "running":
-            raise UpgradeError("RoofSpanRelayConnector did not stay running")
-        checks["relay"] = "ok"
+            time.sleep(15)
+            if self.ops.service_status("RoofSpanRelayConnector") != "running":
+                raise UpgradeError("RoofSpanRelayConnector did not stay running")
+            checks["relay"] = "ok"
+        else:
+            checks["relay"] = f"left as it was before the upgrade ({relay_before or 'not stopped by this attempt'})"
         self.st["health_" + ("new" if new else "previous")] = checks
 
     # -- recovery ----------------------------------------------------------------------------------------

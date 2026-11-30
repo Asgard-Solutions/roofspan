@@ -22,7 +22,21 @@
   - `msiexec` 1618 is retried and 3010 is passed to Burn.
   - Loopback health checks bypass proxies.
   - `pg_restore` stderr goes to a file, so no pipe deadlock.
-- **Tests (Linux; Windows simulated):** Windows suite 456 passed / 127 skipped. Coordinator tests pass 28/28 against real PostgreSQL. Review suites pass 47/47. NOT verified on Windows.
+- **Privilege-boundary hardening (iteration 151):**
+  - A planted, linked or junctioned `upgrade`/`upgrade-backups` tree, or one not owned by an administrator, is quarantined before any state is read.
+  - Resume validates every path in `state.json`.
+  - A pre-existing temp file is never reused.
+  - The relay is started on abort only if it was recorded as running.
+  - The original MSI is used for reinstall only if it is in the Package Cache.
+  - The previous SeDebugPrivilege state is restored, and ERROR_NOT_ALL_ASSIGNED is reported.
+- **Iteration 152 follow-ups:**
+  - An owner-stopped relay no longer turns a rollback into FAILED.
+  - An unlistable or uninspectable tree is untrusted.
+  - The tree is checked again after protection, which closes the check-then-create race; a persistent racer is refused.
+  - Quarantine names are unique, and a planted file named `upgrade` is quarantined.
+  - `run()` does not start a new attempt when the interrupted one is UNTRUSTED or FAILED.
+  - The state file is also validated for: database dump paths and names, the PostgreSQL tools folder, and `previous.msi` being the exact backup copy.
+- **Tests (Linux; Windows simulated):** Windows suite 472 passed / 128 skipped. Coordinator tests pass 29/29 against real PostgreSQL. Backend review suites pass 47/47. ruff F is clean. Coordinator tests pass 28/28 against real PostgreSQL. Review suites pass 47/47. NOT verified on Windows.
 - **Known open item:** an automatic update launched by the broker (0.5.x and later) may block on the broker stop inside the coordinated MSI. This does not affect the manual 0.4.8 → 0.5.0 run and needs a Windows check.
 
 ## 2026-12-01 — P0 service dependency conflict: field evidence confirms the fix already in place (no version change)

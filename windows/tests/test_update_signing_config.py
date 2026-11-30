@@ -1,7 +1,5 @@
 """Windows update-signing configuration: key resolution, validation, staging, packaging gates and the signed
 update workflow. Uses ISOLATED test keys only (tmp dirs and a tmp trust file); never the real trust file."""
-import base64
-import datetime
 import json
 import re
 import os

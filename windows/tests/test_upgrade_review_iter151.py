@@ -183,7 +183,8 @@ def test_planted_upgrade_folder_is_moved_aside_and_never_read(tmp_path):
     up = data / "upgrade"
     up.mkdir()
     (up / "state.json").write_text('{"attempt_id": "x", "state": "INSTALLING"}')
-    ops.owner_trusted = lambda p: False
+    (up / "PLANTED").write_text("")
+    ops.owner_trusted = lambda p: not (os.path.basename(p) == "PLANTED" or os.path.exists(os.path.join(p, "PLANTED")))
     c = _coord(tmp_path, ops)
     c.run(str(tmp_path / "new.msi"), "0.5.0")
     assert any(n.startswith("upgrade.untrusted-") for n in os.listdir(data))
