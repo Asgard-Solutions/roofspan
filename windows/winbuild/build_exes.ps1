@@ -126,20 +126,7 @@ function Assert-ServiceBuildInfo {
     [Parameter(Mandatory=$true)][string]$ExpectedSha,
     [Parameter(Mandatory=$true)][string]$ExpectedVersion
   )
-  $probe = Invoke-BuildInfoProbe $ExePath   # ServicesBuild.psm1: captures output even for elevation-requesting exes
-  $output = $probe.Output
-  $exitCode = $probe.ExitCode
-  if ($probe.StdErr) { Write-Host "    ($Service --build-info stderr: $($probe.StdErr.Trim()))" }
-  if ($exitCode -ne 0) { throw "$Service --build-info failed for '$ExePath' (exit $exitCode). The binary may be stale." }
-  $jsonLine = $output | Where-Object { $_ -match '^\s*\{' } | Select-Object -Last 1
-  if (-not $jsonLine) { throw "$Service '$ExePath' did not return build-info JSON. The binary may be stale." }
-  try { $info = $jsonLine | ConvertFrom-Json } catch { throw "$Service '$ExePath' returned invalid build-info JSON: $jsonLine" }
-  if ($info.service -ne $Service) { throw "Service identity mismatch in '$ExePath': expected $Service, found '$($info.service)'." }
-  if ($info.build_sha -ne $ExpectedSha) { throw "$Service source mismatch in '$ExePath': expected $ExpectedSha, found $($info.build_sha)." }
-  if ($info.version -ne $ExpectedVersion) { throw "$Service version mismatch in '$ExePath': expected $ExpectedVersion, found $($info.version)." }
-  if ($info.build_contract -ne "roofspan-build-identity-v1") { throw "$Service build contract mismatch in '$ExePath': '$($info.build_contract)'." }
-  if ($info.embedded -ne $true) { throw "$Service '$ExePath' does not carry an embedded build identity." }
-  if ([bool]$info.fault_injection -ne [bool]$TestFaultInjection) { throw "$Service '$ExePath' fault_injection=$($info.fault_injection) does not match this build." }
+  $info = Assert-BuildInfo -ExePath $ExePath -Service $Service -ExpectedSha $ExpectedSha -ExpectedVersion $ExpectedVersion -ExpectedFaultInjection ([bool]$TestFaultInjection)
   Write-Host "==> Verified $Service build identity: SHA=$($info.build_sha) version=$($info.version)"
 }
 
@@ -259,9 +246,14 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed for roofspan-upgrade.spec (exit $LASTEXITCODE)." }
     $upgradeExe = Join-Path $PSScriptRoot "dist\roofspan-upgrade.exe"
     Assert-ServiceBuildInfo -ExePath $upgradeExe -Service "roofspan-upgrade" -ExpectedSha $gitSha -ExpectedVersion $releaseVersion
+    $upgradeHash = Get-ServiceExeSha256 $upgradeExe
     New-Item -ItemType Directory -Force -Path $UpgradeOutDir | Out-Null
-    Copy-Item $upgradeExe (Join-Path $UpgradeOutDir "roofspan-upgrade.exe") -Force
-    Assert-ServiceBuildInfo -ExePath (Join-Path $UpgradeOutDir "roofspan-upgrade.exe") -Service "roofspan-upgrade" -ExpectedSha $gitSha -ExpectedVersion $releaseVersion
+    $stagedUpgrade = Join-Path $UpgradeOutDir "roofspan-upgrade.exe"
+    Copy-Item $upgradeExe $stagedUpgrade -Force
+    if ((Get-ServiceExeSha256 $stagedUpgrade) -ne $upgradeHash) { throw "Staged roofspan-upgrade.exe differs from the compiled one ($upgradeHash)." }
+    $prov = Write-UpgradeProvenance -UpgradeDir $UpgradeOutDir -Version $releaseVersion -GitSha $gitSha -FaultInjection ([bool]$TestFaultInjection)
+    $null = Assert-StagedUpgradeCoordinator -UpgradeDir $UpgradeOutDir -ExpectedSha $gitSha -ExpectedVersion $releaseVersion -AllowFaultInjection ([bool]$TestFaultInjection)
+    Write-Host "==> Wrote $prov"
   }
 } finally {
   Remove-Item Env:\ROOFSPAN_BUILD_INFO_HOOK -ErrorAction SilentlyContinue

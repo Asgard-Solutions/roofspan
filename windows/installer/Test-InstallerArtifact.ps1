@@ -77,8 +77,10 @@ Assert-That ($null -ne $uc -and $embedded.ContainsKey($uc.sha256)) "the bundle d
 $ucPath = (Get-ChildItem $ac -Recurse -File | Where-Object { (Get-Sha $_.FullName) -eq $uc.sha256 } | Select-Object -First 1).FullName
 $ucRun = Join-Path $WorkDir "roofspan-upgrade.exe"; Copy-Item $ucPath $ucRun -Force
 Import-Module (Join-Path $PSScriptRoot "ServicesBuild.psm1") -Force
-$ucLine = (Invoke-BuildInfoProbe $ucRun).Output | Where-Object { $_ -match '^\s*\{' } | Select-Object -Last 1   # coordinator requests elevation
-$ucInfo = $ucLine | ConvertFrom-Json
+$ucProbe = Invoke-BuildInfoProbe -ExePath $ucRun   # asInvoker: runs unelevated, no UAC prompt, no extra window
+Assert-That ($null -eq $ucProbe.Failure) "embedded roofspan-upgrade.exe --build-info failed: $($ucProbe.Failure) $($ucProbe.Detail)"
+$ucLine = $ucProbe.JsonLine
+$ucInfo = $ucProbe.Info
 Assert-That ($ucInfo.service -eq "roofspan-upgrade" -and $ucInfo.build_sha -eq $ExpectedGitSha -and $ucInfo.version -eq $ExpectedVersion) "embedded roofspan-upgrade.exe identity mismatch: $ucLine"
 Assert-That ($ucInfo.fault_injection -ne $true) "embedded roofspan-upgrade.exe is a fault-injection TEST build"
 Assert-That ($embedded.ContainsKey($msiSha)) "the coordinator's MSI payload is missing"

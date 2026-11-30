@@ -17,7 +17,9 @@ param(
   [string]$UpdateSigningPrivateKey = "",
   [string]$OutDir = ".\dist",
   [string]$UpdatePublicKey = "",
-  [switch]$NoAutoStage
+  [switch]$NoAutoStage,
+  # CI transactional-upgrade tests only (stage.ps1 -TestFaultInjection). Never for production; refused when signing.
+  [switch]$AllowTestFaultInjection
 )
 $ErrorActionPreference = "Stop"
 
@@ -221,7 +223,10 @@ if ($SignCertThumbprint) { Invoke-Sign $msi "Office MSI" }
 
 # 2) Burn bundle -> customer-facing RoofSpanSetup.exe (WebView2 + PostgreSQL + Office MSI).
 $upgradeExe = Join-Path $StageDir "upgrade\roofspan-upgrade.exe"
-if (-not (Test-Path $upgradeExe)) { throw "Staged upgrade coordinator missing: $upgradeExe. Run stage.ps1 again." }
+if ($AllowTestFaultInjection -and $SignCertThumbprint) { throw "-AllowTestFaultInjection cannot be combined with signing: production builds never contain fault injection." }
+# Independently re-verify the exact coordinator binary handed to Burn: provenance, SHA-256, embedded identity.
+$upgradeProvenance = Assert-StagedUpgradeCoordinator -UpgradeDir (Join-Path $StageDir "upgrade") -ExpectedSha $gitSha `
+                       -ExpectedVersion $Version -AllowFaultInjection ([bool]$AllowTestFaultInjection)
 wix build .\bundle.wxs -arch x64 -d "Version=$Version" -d "MsiPath=$msi" -d "UpgradeExe=$upgradeExe" `
   -d "PostgresInstaller=$PostgresInstaller" `
   -d "WebView2StandaloneInstaller=$WebView2StandaloneInstaller" `
@@ -299,6 +304,8 @@ $metadata = [ordered]@{
     webview2 = Get-FileFacts $WebView2StandaloneInstaller
   }
   upgrade_coordinator = Get-FileFacts $upgradeExe
+  upgrade_coordinator_build = [ordered]@{ git_sha = $upgradeProvenance.git_sha; version = $upgradeProvenance.version;
+                                          fault_injection = [bool]$upgradeProvenance.fault_injection }
   service_executables = $servicesManifest.executables
   update_public_key_sha256 = if (Test-Path $updateKey) { (Get-FileHash $updateKey -Algorithm SHA256).Hash.ToLowerInvariant() } else { $null }
   update_public_key_placeholder = [bool]$updateKeyPlaceholder

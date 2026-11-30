@@ -1288,7 +1288,7 @@ jobs:
           try {
             .\stage.ps1 -StageDir (Join-Path $env:RUNNER_TEMP "stage-next") -UpdatePublicKey $pub -TestFaultInjection
             .\build.ps1 -Version $next -StageDir (Join-Path $env:RUNNER_TEMP "stage-next") -PostgresInstaller $env:EDB_INSTALLER `
-              -WebView2StandaloneInstaller $env:WV_INSTALLER -OutDir (Join-Path $env:RUNNER_TEMP "dist-next")
+              -WebView2StandaloneInstaller $env:WV_INSTALLER -OutDir (Join-Path $env:RUNNER_TEMP "dist-next") -AllowTestFaultInjection
           } finally { Pop-Location }
           $bi = & (Join-Path $env:RUNNER_TEMP "stage-next\upgrade\roofspan-upgrade.exe") --build-info | ConvertFrom-Json
           if ($bi.fault_injection -ne $true -or $bi.version -ne $next) { throw "N is not the fault-injection test build" }

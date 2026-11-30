@@ -139,6 +139,8 @@ $requiredStage = @(
   (Join-Path $services "roofspan-update-service\roofspan-update-service.exe"),
   (Join-Path $services "roofspan-update-broker\roofspan-update-broker.exe"),
   (Join-Path $services "services-build-manifest.json"),
+  (Join-Path $upgradeDir "roofspan-upgrade.exe"),
+  (Join-Path $upgradeDir "roofspan-upgrade.build.json"),
   (Join-Path $frontend "index.html"),
   (Join-Path $shell "RoofSpanOffice.exe"),
   (Join-Path $runtime "RoofSpan.ico"),
@@ -148,6 +150,11 @@ $script:stageStep = "final stage check"
 foreach ($p in $requiredStage) {
   if (-not (Test-Path $p)) { throw "Stage incomplete - missing '$p'. Staging did NOT complete." }
 }
+# The upgrade coordinator (separate Burn payload) must be the exact binary compiled in this run, for this source.
+$script:stageStep = "upgrade coordinator verification"
+Import-Module (Join-Path $PSScriptRoot "ServicesBuild.psm1") -Force
+$null = Assert-StagedUpgradeCoordinator -UpgradeDir $upgradeDir -ExpectedSha "$($script:stageSha)".Trim() `
+          -ExpectedVersion $script:stageVersion -AllowFaultInjection ([bool]$TestFaultInjection)
 
 $script:stageStep = "done"
 Write-StageStatus "complete"

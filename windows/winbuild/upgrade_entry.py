@@ -6,7 +6,14 @@ r"""roofspan-upgrade.exe - transactional RoofSpan Office upgrade coordinator.
   roofspan-upgrade.exe status
 
 Exit codes: 0 = COMPLETE (or nothing to recover), 1 = ROLLED_BACK (previous version healthy),
-2 = FAILED (manual recovery required; verified backup retained), 3 = usage error.
+2 = FAILED (manual recovery required; verified backup retained), 3 = usage error,
+4 = not elevated (privileged command refused before any change).
+
+Privilege model: the executable manifest is asInvoker, so `--build-info` (and read-only `status`) run as the
+calling user with no UAC prompt. `run`, `resume` and `uninstall` change the installed product, services, the
+database and ProgramData, so they verify the process token is elevated FIRST and refuse otherwise. Their callers
+are all elevated already: the per-machine Burn bundle (install / upgrade / rollback), the ONSTART recovery task
+(LocalSystem) and the update service (LocalSystem). Manual recovery: an Administrator PowerShell.
 """
 from __future__ import annotations
 
@@ -19,6 +26,36 @@ import sys
 import build_identity
 
 EXIT = {"COMPLETE": 0, "NONE": 0, "ROLLED_BACK": 1, "FAILED": 2}
+EXIT_NOT_ELEVATED = 4
+PRIVILEGED_COMMANDS = frozenset({"run", "resume", "uninstall"})
+
+
+def is_elevated() -> bool:
+    """True when this process runs with an elevated (full administrator / LocalSystem) Windows token."""
+    if os.name != "nt":
+        return True  # Windows-only product; non-Windows hosts only run the Linux coordinator test-suite
+    import ctypes
+    from ctypes import wintypes
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    advapi32.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+    advapi32.OpenProcessToken.restype = wintypes.BOOL
+    advapi32.GetTokenInformation.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
+                                             ctypes.POINTER(wintypes.DWORD)]
+    advapi32.GetTokenInformation.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    token = wintypes.HANDLE()
+    if not advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), 0x0008, ctypes.byref(token)):  # TOKEN_QUERY
+        return False
+    try:
+        elevation = wintypes.DWORD(0)
+        size = wintypes.DWORD(0)
+        ok = advapi32.GetTokenInformation(token, 20, ctypes.byref(elevation), ctypes.sizeof(elevation),  # TokenElevation
+                                          ctypes.byref(size))
+        return bool(ok) and elevation.value != 0
+    finally:
+        kernel32.CloseHandle(token)
 
 
 def _logger(data_root: str) -> logging.Logger:
@@ -47,6 +84,11 @@ def main(argv=None) -> int:
     sub.add_parser("uninstall")
     sub.add_parser("status")
     args = ap.parse_args(argv)
+    if args.cmd in PRIVILEGED_COMMANDS and not is_elevated():
+        sys.stderr.write(f"roofspan-upgrade {args.cmd} must run elevated (Administrator or LocalSystem). RoofSpan Setup "
+                         "and the recovery task do this automatically; for manual recovery use an Administrator "
+                         "PowerShell. No changes were made.\n")
+        return EXIT_NOT_ELEVATED
 
     data_root = os.environ.get("ROOFSPAN_DATA_ROOT", r"C:\ProgramData\RoofSpan")
     install_root = os.environ.get("ROOFSPAN_INSTALL_ROOT", r"C:\Program Files\RoofSpan Office")
