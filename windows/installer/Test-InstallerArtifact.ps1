@@ -76,7 +76,9 @@ $uc = $meta.upgrade_coordinator
 Assert-That ($null -ne $uc -and $embedded.ContainsKey($uc.sha256)) "the bundle does not embed the recorded roofspan-upgrade.exe"
 $ucPath = (Get-ChildItem $ac -Recurse -File | Where-Object { (Get-Sha $_.FullName) -eq $uc.sha256 } | Select-Object -First 1).FullName
 $ucRun = Join-Path $WorkDir "roofspan-upgrade.exe"; Copy-Item $ucPath $ucRun -Force
-$ucLine = @(& $ucRun --build-info) | Where-Object { $_ -match '^\s*\{' } | Select-Object -Last 1
+$prevCompat = $env:__COMPAT_LAYER; $env:__COMPAT_LAYER = "RunAsInvoker"   # coordinator is requireAdministrator; probe without UAC
+try { $ucLine = @(& $ucRun --build-info) | Where-Object { $_ -match '^\s*\{' } | Select-Object -Last 1 }
+finally { if ($null -eq $prevCompat) { Remove-Item Env:__COMPAT_LAYER -ErrorAction SilentlyContinue } else { $env:__COMPAT_LAYER = $prevCompat } }
 $ucInfo = $ucLine | ConvertFrom-Json
 Assert-That ($ucInfo.service -eq "roofspan-upgrade" -and $ucInfo.build_sha -eq $ExpectedGitSha -and $ucInfo.version -eq $ExpectedVersion) "embedded roofspan-upgrade.exe identity mismatch: $ucLine"
 Assert-That ($ucInfo.fault_injection -ne $true) "embedded roofspan-upgrade.exe is a fault-injection TEST build"

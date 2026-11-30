@@ -68,9 +68,13 @@ The earlier rehearsal estimate (119 + 2) used a looser rule; the stricter eviden
 Scripts: `scripts/upgrade_rehearsal.sh` (A), `scripts/upgrade_rehearsal_incorrect.sh` (B), `scripts/upgrade_rehearsal_corrected.sh` (C).
 
 ## Build requirements
-- Source: commit `f5632fb6c63b64439b8029c8c6ac157ef21ae77b` contains every application change (later commits only touch
-  `memory/` and `test_reports/`; verify with `git diff --stat f5632fb HEAD -- . ':!memory' ':!test_reports'` → empty).
+- Source: the commit named in the latest handoff contains every application change (later commits only touch
+  `memory/` and `test_reports/`; verify with `git diff --stat <RC commit> HEAD -- . ':!memory' ':!test_reports'` → empty).
   Note: the platform auto-save does not commit `package-lock.json`; it was committed explicitly in f5632fb.
+- Windows build fix (2026-11-26): `roofspan-upgrade.exe` requests elevation (uac_admin); its `--build-info` probe in
+  `build_exes.ps1` and `Test-InstallerArtifact.ps1` now runs with `__COMPAT_LAYER=RunAsInvoker` so a non-elevated build
+  shell captures the JSON instead of relaunching it through UAC. Re-run `stage.ps1` (the failed stage stopped before the
+  frontend, hence the missing `_stage\frontend\index.html`), then `build.ps1`.
 - Office (Windows): `windows/installer/stage.ps1` then `build.ps1` from a Git checkout of that commit (Node/yarn, .NET SDK,
   Python/PyInstaller, WiX). The guarded frontend build sets aside `frontend/.env*` and `REACT_APP_*`, builds with relative
   `/api`, strips preview-only scripts, stamps version + SHA and rejects preview/hosted addresses (PowerShell 5.1 and 7.x).
