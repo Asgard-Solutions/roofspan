@@ -105,6 +105,7 @@ def test_main_diagnose_ready_exit_0(field_machine, tmp_path, monkeypatch, capsys
     monkeypatch.setattr(WinOps, "installed_products", lambda self: orig_ips(ops))
     monkeypatch.setattr(WinOps, "msi_properties", lambda self, p: orig_props(ops, p))
     # 0.5.0 diagnose also requires service configuration readiness (simulated SCM: all services installed/queryable)
+    monkeypatch.setattr(WinOps, "service_preflight", lambda self: {"problems": [], "process_snapshot": "ok"})
     monkeypatch.setattr(WinOps, "describe_service", lambda self, n: {"service": n, "installed": True,
                                                                      "status": {"state": "running"}})
     data = tmp_path / "d2"

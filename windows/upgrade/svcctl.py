@@ -15,7 +15,7 @@ result, state transitions (state, checkpoint, wait hint, pid), dependents, elaps
 from __future__ import annotations
 
 import datetime as _dt
-import os
+import ntpath
 import time
 
 STOPPED, START_PENDING, STOP_PENDING, RUNNING, CONTINUE_PENDING, PAUSE_PENDING, PAUSED = 1, 2, 3, 4, 5, 6, 7
@@ -132,53 +132,80 @@ class PyWin32Scm:
                    {"ResetPeriod": min(int(fa["ResetPeriod"] or 0), 0x7FFFFFFF), "RebootMsg": fa.get("RebootMsg"), "Command": fa.get("Command"),
                     "Actions": tuple(tuple(a) for a in fa["Actions"])})
 
-    # -- the service's process (kernel32 via ctypes; no extra pywin32 modules) --
+    # -- processes (kernel32 via ctypes) --
+    # Field defect (0.4.8 -> 0.5.0, build 6609eb7): process-exit checks opened the service process with
+    # OpenProcess. The service runs as NT SERVICE\RoofSpanBackend; its process DACL does not grant the
+    # (elevated, non-SYSTEM) coordinator access, so OpenProcess failed AT ONCE (not after 30 s) and the failure
+    # was read as "still running". A Toolhelp process snapshot needs no access to the target process.
     def _k32(self):
         import ctypes
         from ctypes import wintypes
         k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.CreateToolhelp32Snapshot.argtypes, k.CreateToolhelp32Snapshot.restype = [wintypes.DWORD, wintypes.DWORD], wintypes.HANDLE
+        k.Process32FirstW.argtypes = k.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
+        k.Process32FirstW.restype = k.Process32NextW.restype = wintypes.BOOL
         k.OpenProcess.argtypes, k.OpenProcess.restype = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD], wintypes.HANDLE
-        k.WaitForSingleObject.argtypes, k.WaitForSingleObject.restype = [wintypes.HANDLE, wintypes.DWORD], wintypes.DWORD
-        k.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
-        k.QueryFullProcessImageNameW.restype = wintypes.BOOL
         k.TerminateProcess.argtypes, k.TerminateProcess.restype = [wintypes.HANDLE, wintypes.UINT], wintypes.BOOL
         k.CloseHandle.argtypes, k.CloseHandle.restype = [wintypes.HANDLE], wintypes.BOOL
         return k
 
-    def process_wait(self, pid: int, seconds: float) -> bool:
-        """True only when the process has exited / no longer exists (OpenProcess error 87). Any other failure
-        to open it (e.g. access denied) counts as STILL RUNNING, so it can never be assumed gone."""
-        import ctypes
-        k = self._k32()
-        h = k.OpenProcess(0x00100000 | 0x1000, False, pid)  # SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION
-        if not h:
-            return ctypes.get_last_error() == 87
-        try:
-            return k.WaitForSingleObject(h, int(seconds * 1000)) == 0
-        finally:
-            k.CloseHandle(h)
-
-    def terminate_if_image(self, pid: int, expected_exe: str) -> str | None:
-        """One handle for check AND terminate (no pid-reuse window). Returns the image seen; terminates only
-        when it equals expected_exe."""
+    def snapshot(self) -> dict:
+        """{pid: {"pid", "ppid", "name"}} for every process (name = executable file name)."""
         import ctypes
         from ctypes import wintypes
+
+        class PROCESSENTRY32W(ctypes.Structure):
+            _fields_ = [("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD), ("th32ProcessID", wintypes.DWORD),
+                        ("th32DefaultHeapID", ctypes.c_size_t), ("th32ModuleID", wintypes.DWORD),
+                        ("cntThreads", wintypes.DWORD), ("th32ParentProcessID", wintypes.DWORD),
+                        ("pcPriClassBase", wintypes.LONG), ("dwFlags", wintypes.DWORD), ("szExeFile", wintypes.WCHAR * 260)]
+
         k = self._k32()
-        h = k.OpenProcess(0x0001 | 0x00100000 | 0x1000, False, pid)  # TERMINATE | SYNCHRONIZE | QUERY_LIMITED
-        if not h:
-            return None
+        h = k.CreateToolhelp32Snapshot(0x2, 0)  # TH32CS_SNAPPROCESS
+        if not h or h == wintypes.HANDLE(-1).value:
+            raise Win32Failure(ctypes.get_last_error(), "CreateToolhelp32Snapshot")
         try:
-            buf, n = ctypes.create_unicode_buffer(1024), wintypes.DWORD(1024)
-            image = buf.value if k.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(n)) else None
-            if image and _same_path(image, expected_exe):
-                k.TerminateProcess(h, 1)
-            return image
+            e = PROCESSENTRY32W()
+            e.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+            out, ok = {}, k.Process32FirstW(h, ctypes.byref(e))
+            while ok:
+                out[e.th32ProcessID] = {"pid": e.th32ProcessID, "ppid": e.th32ParentProcessID, "name": e.szExeFile}
+                ok = k.Process32NextW(h, ctypes.byref(e))
+            if not out:
+                raise Win32Failure(ctypes.get_last_error(), "Process32FirstW")
+            return out
         finally:
             k.CloseHandle(h)
 
+    def terminate(self, pid: int) -> None:
+        """A NT SERVICE\* process's DACL does not grant Administrators PROCESS_TERMINATE; SeDebugPrivilege
+        (held, disabled, by elevated admins) is enabled only for this one call and disabled again."""
+        import win32api
+        import win32security
+        tok = win32security.OpenProcessToken(win32api.GetCurrentProcess(),
+                                             win32security.TOKEN_ADJUST_PRIVILEGES | win32security.TOKEN_QUERY)
+        luid = win32security.LookupPrivilegeValue(None, win32security.SE_DEBUG_NAME)
+        prev = win32security.AdjustTokenPrivileges(tok, False, [(luid, win32security.SE_PRIVILEGE_ENABLED)])
+        if win32api.GetLastError() == 1300:   # ERROR_NOT_ALL_ASSIGNED
+            win32api.CloseHandle(tok)
+            raise Win32Failure(1300, "AdjustTokenPrivileges(SeDebugPrivilege)")
+        try:
+            self._terminate(pid)
+        finally:
+            win32security.AdjustTokenPrivileges(tok, False, prev)   # restore the previous state exactly
+            win32api.CloseHandle(tok)
 
-def _same_path(a: str, b: str) -> bool:
-    return bool(a and b) and os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
+    def _terminate(self, pid: int) -> None:
+        import ctypes
+        k = self._k32()
+        h = k.OpenProcess(0x0001, False, pid)  # PROCESS_TERMINATE
+        if not h:
+            raise Win32Failure(ctypes.get_last_error(), "OpenProcess(PROCESS_TERMINATE)")
+        try:
+            if not k.TerminateProcess(h, 1):
+                raise Win32Failure(ctypes.get_last_error(), "TerminateProcess")
+        finally:
+            k.CloseHandle(h)
 
 
 class Win32Failure(Exception):
@@ -294,21 +321,47 @@ class ServiceController:
             self.scm.close(h)
 
     def _await_process_exit(self, name, pid, seconds, expected_exe, rec) -> None:
-        """The SCM reports STOPPED when the stop handler returns; the process can linger (interpreter exit).
-        Files of a lingering process block the MSI. Compatibility recovery, narrowly scoped: only the SAME pid
-        the SCM reported for THIS service, only after the service reported STOPPED (its own shutdown ran), and
-        only when the process image is this service's registered executable. PostgreSQL is never touched;
-        the database is transactional and the backup is taken after this point."""
-        if not pid or self.scm.process_wait(pid, seconds):
+        """After STOPPED, confirm the service's process left memory, from a process snapshot (needs no access
+        to the process). Gone, or the pid now belongs to another executable -> exited. Compatibility recovery,
+        narrowly scoped: if the SAME pid still runs THIS service's executable as a child of services.exe after
+        the bounded wait, it is ended (the service already ran its own shutdown and reported STOPPED;
+        PostgreSQL is never touched; the backup is taken after this point)."""
+        if not pid:
             return
-        image = self.scm.terminate_if_image(pid, expected_exe) if expected_exe else None
-        rec["lingering_process"] = {"pid": pid, "image": image}
-        if not _same_path(image, expected_exe):
-            raise ServiceControlError(name, "stop", None, f"service reported STOPPED but process {pid} is still running "
-                                      f"after {seconds:.0f}s and is not verifiably this service's executable", rec)
-        if not self.scm.process_wait(pid, 10):
+        exe_name = ntpath.basename(expected_exe or "").lower()
+        t0, deadline = self.clock(), self.clock() + seconds
+        while True:
+            snap = self._snapshot(name, rec)
+            p = snap.get(pid)
+            if p is None or (exe_name and p["name"].lower() != exe_name):
+                rec["process_exit"] = {"pid": pid, "result": "exited" if p is None else f"pid now used by {p['name']}",
+                                       "after_s": round(self.clock() - t0, 1)}
+                return
+            if self.clock() >= deadline:
+                break
+            self.sleep(0.5)
+        parent = snap.get(p["ppid"]) or {}
+        rec["lingering_process"] = {"pid": pid, "name": p["name"], "ppid": p["ppid"], "parent": parent.get("name"),
+                                    "after_s": round(self.clock() - t0, 1)}
+        if not exe_name or str(parent.get("name", "")).lower() != "services.exe":
+            raise ServiceControlError(name, "stop", None, f"service reported STOPPED but process {pid} ({p['name']}) is "
+                                      f"still running after {seconds:.0f}s and is not verifiably this service's process", rec)
+        try:
+            self.scm.terminate(pid)
+        except Win32Failure as e:
+            raise ServiceControlError(name, "end lingering service process", e.code, f"process {pid}", rec) from None
+        end = self.clock() + 10
+        while pid in self._snapshot(name, rec) and self.clock() < end:
+            self.sleep(0.5)
+        if pid in self._snapshot(name, rec):
             raise ServiceControlError(name, "stop", None, f"lingering service process {pid} could not be ended", rec)
         rec["outcome_detail"] = "stopped (lingering process ended after STOPPED)"
+
+    def _snapshot(self, name, rec) -> dict:
+        try:
+            return self.scm.snapshot()
+        except Win32Failure as e:
+            raise ServiceControlError(name, "process snapshot", e.code, record=rec) from None
 
     def start(self, name: str, timeout: float = START_TIMEOUT) -> dict:
         t0 = self.clock()

@@ -201,6 +201,14 @@ def diagnose(data_root: str, previous_msi_override: str | None = None, ops=None)
         r["notes"] = [f"{BROKER_SERVICE} could not be queried: {broker.get('error') or broker['status']['error']}"]
     elif not broker.get("installed"):
         r["notes"] = [f"{BROKER_SERVICE} is not installed (expected before 0.5.0); the upgrade installs it"]
+    try:
+        r["service_preflight"] = pre = ops.service_preflight()   # the exact read-only check PREFLIGHT runs
+        for problem in pre.get("problems", []):
+            svc_ok = False
+            r["errors"].append(f"service preflight: {problem}")
+    except Exception as e:  # noqa: BLE001
+        svc_ok = False
+        r["errors"].append(f"service preflight: {e}")
     r["service_configuration_ok"] = svc_ok
     r["ready_for_upgrade"] = r["previous_msi_ready"] and svc_ok
     return r
@@ -256,6 +264,8 @@ def main(argv=None) -> int:
     if args.cmd == "resume":
         return EXIT.get(co.resume(), 2)
     state = co.run(args.msi, build_identity.VERSION, args.previous_msi or None)
+    if state == "COMPLETE" and co.st.get("reboot_required"):
+        return 3010   # Burn's default ExePackage handling: success, schedule a reboot (files were in use)
     return EXIT.get(state, 2)
 
 

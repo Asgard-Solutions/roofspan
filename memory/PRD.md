@@ -3044,3 +3044,16 @@ reminders = Office Home + Field My Day lists only (no email/push).
 - Root cause: coordinator stopped Backend before its dependent RelayConnector (SCM 1051), sc.exe result ignored.
 - Fix: upgrade/svcctl.py (SCM API), dependents-first STOP_ORDER, recorded service_control, failure-action suspend/restore,
   bounded waits, narrow lingering-process handling, diagnose service readiness. Linux simulated only; Windows outstanding.
+
+### 2026-12-01 — P0 process-exit verification + upgrade hardening (Office 0.5.0, no version change)
+- **Field root cause (build 6609eb7):**
+  - After the Backend reported STOPPED, the process check called `OpenProcess` on the `NT SERVICE\RoofSpanBackend` process.
+  - Access was denied to the elevated administrator, so the check failed instantly. It reported "still running" with image `null` and rolled back.
+- **Fix:** a Toolhelp snapshot, which needs no access to the process. Termination is used only for a verified lingering process of the same executable after a bounded wait, with SeDebugPrivilege scoped to that call.
+- **Also added:**
+  - a read-only service preflight, also part of `diagnose`;
+  - protected and quarantined state folders, plus validation of every path in the state file;
+  - an MSI identity check in preflight;
+  - `msiexec` 1618 retry and 3010 passed to Burn;
+  - safer abort and recovery ordering.
+- **Tests:** iterations 150–152 (Linux; Windows simulated). Real Windows 0.4.8 → 0.5.0 upgrade outstanding (RC-14).

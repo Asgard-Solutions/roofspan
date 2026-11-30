@@ -117,6 +117,9 @@ class FakeWinOps(WinOps):
     def __init__(self, dll):
         self._msi_api = msiapi.Msi(dll)
 
+    def service_preflight(self):
+        return {"problems": [], "process_snapshot": "ok"}
+
     def describe_service(self, name):
         return {"service": name, "installed": name != "RoofSpanUpdateBroker", "status": {"state": "running"}}
 

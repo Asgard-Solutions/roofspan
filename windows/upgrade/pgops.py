@@ -173,8 +173,10 @@ class Pg:
 
     def replay_counts(self, path: str) -> dict:
         """Stream the WHOLE archive through pg_restore (no database) and count COPY rows per table."""
+        import tempfile
+        errf = tempfile.TemporaryFile()   # stderr to a file: a full stderr pipe can never block the stdout reader
         p = subprocess.Popen([self._tool("pg_restore"), "-f", "-", path], env=self._env(),
-                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                             stdout=subprocess.PIPE, stderr=errf)
         counts, current = {}, None
         copy_re = re.compile(r'^COPY ("?[^".\s]+"?)\.("?[^".\s]+"?) .* FROM stdin;$')
         for raw in p.stdout:
@@ -188,8 +190,11 @@ class Pg:
                 current = None
             else:
                 counts[current] += 1
-        err = p.stderr.read().decode("utf-8", "replace")
-        if p.wait() != 0:
+        rc = p.wait()
+        errf.seek(0)
+        err = errf.read().decode("utf-8", "replace")
+        errf.close()
+        if rc != 0:
             raise UpgradeError(f"backup archive is not fully readable: {redact(err, [self.conn.password])[-500:]}")
         return counts
 

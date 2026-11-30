@@ -36,7 +36,8 @@ class FakeScm:
 
     def __init__(self, services, clock):
         self.s, self.clock = services, clock
-        self.calls, self.processes, self.images, self.terminated = [], {}, {}, []
+        self.calls, self.processes, self.terminated = [], {}, []
+        self.snapshot_error = self.terminate_error = None
         self.errors = {}   # (op, name) -> win32 code
 
     def _err(self, op, name):
@@ -101,18 +102,19 @@ class FakeScm:
         self.calls.append(("set_fa", h))
         self.s[h]["fa"] = {**fa, "Actions": [list(a) for a in fa["Actions"]]}
 
-    def process_wait(self, pid, seconds):
-        alive = self.processes.get(pid, False)
-        if alive:
-            self.clock.sleep(seconds)
-        return not alive
+    def snapshot(self):
+        self.calls.append(("snapshot",))
+        if self.snapshot_error:
+            raise S.Win32Failure(self.snapshot_error)
+        return {600: {"pid": 600, "ppid": 4, "name": "services.exe"},
+                **{pid: {"pid": pid, **p} for pid, p in self.processes.items()}}
 
-    def terminate_if_image(self, pid, expected):
-        image = self.images.get(pid)
-        if image and S._same_path(image, expected):
-            self.terminated.append(pid)
-            self.processes[pid] = False
-        return image
+    def terminate(self, pid):
+        self.calls.append(("terminate", pid))
+        if self.terminate_error:
+            raise S.Win32Failure(self.terminate_error)
+        self.terminated.append(pid)
+        self.processes.pop(pid, None)
 
 
 def office(clock, **over):
@@ -247,26 +249,89 @@ def test_request_timeout_1053_keeps_watching_within_the_bound():
 
 # ---- lingering process after STOPPED (narrow compatibility recovery) ----
 
+def _linger(scm, pid, name="roofspan-backend.exe", ppid=600):
+    scm.processes[pid] = {"name": name, "ppid": ppid}
+
+
+def test_field_6609eb7_process_already_gone_after_stopped_is_success():
+    """Field: Backend STOPPED at 17 s with exit codes 0; process 6800 had exited. The old check opened the
+    process (access denied for an NT SERVICE account's process), failed at once and reported 'still running'.
+    The snapshot check needs no process access: no lingering process -> clean stop, no termination."""
+    clock = Clock()
+    scm, ctl = office(clock, RoofSpanBackend={"pid": 6800})
+    for n in ("RoofSpanUpdateService", "RoofSpanRelayConnector"):
+        ctl.stop(n)
+    r = ctl.stop("RoofSpanBackend", expected_exe=EXE)
+    assert r["outcome"] == "stopped" and r["process_exit"]["result"] == "exited" and scm.terminated == []
+    assert "lingering_process" not in r and clock.t < 5
+
+
+def test_process_that_exits_during_the_wait_is_success():
+    clock = Clock()
+    scm, ctl = office(clock)
+    _linger(scm, 400, "roofspan-update-service.exe")
+    real = scm.snapshot
+    def snap():
+        if clock.t >= 3:
+            scm.processes.pop(400, None)
+        return real()
+    scm.snapshot = snap
+    r = ctl.stop("RoofSpanUpdateService", expected_exe=r"C:\x\roofspan-update-service.exe")
+    assert r["outcome"] == "stopped" and r["process_exit"]["after_s"] >= 3 and scm.terminated == []
+
+
+def test_pid_reused_by_another_program_is_not_ours():
+    clock = Clock()
+    scm, ctl = office(clock)
+    _linger(scm, 400, "postgres.exe", ppid=100)
+    r = ctl.stop("RoofSpanUpdateService", expected_exe=r"C:\x\roofspan-update-service.exe")
+    assert r["outcome"] == "stopped" and "postgres.exe" in r["process_exit"]["result"] and scm.terminated == []
+
+
 def test_lingering_verified_service_process_is_ended_only_after_stopped():
     clock = Clock()
     scm, ctl = office(clock)
     for n in ("RoofSpanUpdateService", "RoofSpanRelayConnector"):
         ctl.stop(n)
-    scm.processes[200], scm.images[200] = True, EXE
+    _linger(scm, 200)
     r = ctl.stop("RoofSpanBackend", expected_exe=EXE)
     assert scm.terminated == [200] and r["outcome"].startswith("stopped (lingering process ended")
-    assert r["lingering_process"] == {"pid": 200, "image": EXE}
-    assert 100 not in scm.terminated   # PostgreSQL never touched
+    assert r["lingering_process"]["parent"] == "services.exe" and 30 <= r["lingering_process"]["after_s"] <= 31
+    assert 100 not in scm.terminated
 
 
 def test_lingering_unverified_process_is_never_terminated():
-    for image, exe in ((r"C:\Windows\System32\svchost.exe", EXE), (EXE, None), (None, EXE)):
+    for ppid, exe in ((999, EXE), (600, None)):   # parent not services.exe / executable unknown
         clock = Clock()
         scm, ctl = office(clock)
-        scm.processes[400], scm.images[400] = True, image
+        _linger(scm, 400, "roofspan-backend.exe" if exe else "whatever.exe", ppid)
         with pytest.raises(S.ServiceControlError) as e:
-            ctl.stop("RoofSpanUpdateService", expected_exe=exe)
+            ctl.stop("RoofSpanUpdateService", expected_exe=exe and EXE.replace("roofspan-backend", "roofspan-backend"))
         assert scm.terminated == [] and "still running" in str(e.value)
+
+
+def test_native_errors_are_reported_not_guessed():
+    clock = Clock()
+    scm, ctl = office(clock)
+    scm.snapshot_error = 8
+    with pytest.raises(S.ServiceControlError) as e:
+        ctl.stop("RoofSpanUpdateService", expected_exe=EXE)
+    assert e.value.code == 8 and "process snapshot" in str(e.value) and clock.t < 5
+    scm2, ctl2 = office(Clock())
+    for n in ("RoofSpanUpdateService", "RoofSpanRelayConnector"):
+        ctl2.stop(n)
+    _linger(scm2, 200)
+    scm2.terminate_error = 5
+    with pytest.raises(S.ServiceControlError) as e:
+        ctl2.stop("RoofSpanBackend", expected_exe=EXE)
+    assert e.value.code == 5 and "end lingering service process" in str(e.value) and "access denied" in str(e.value)
+
+
+def test_process_checks_never_open_the_service_process():
+    src = (WINDOWS / "upgrade" / "svcctl.py").read_text()
+    body = src[src.index("def _await_process_exit"):src.index("def _snapshot")]
+    assert "OpenProcess" not in body and "process_wait" not in src and "QueryFullProcessImageName" not in src
+    assert "CreateToolhelp32Snapshot" in src
 
 
 def test_exe_of_image_path():
@@ -368,3 +433,52 @@ def test_stop_budget_starts_when_the_control_is_sent():
                                                     "script": [S.STOP_PENDING] * 50 + [S.STOPPED]})
     r = ctl.stop("RoofSpanUpdateService", timeout=120)
     assert r["outcome"] == "stopped" and clock.t > 120
+
+
+def _preflight_ops(clock, **over):
+    scm, ctl = office(clock, **over)
+    for pid in (200, 300, 400):
+        _linger(scm, pid, "roofspan-backend.exe")   # FakeScm.config reports EXE for every service
+    ops = WinOps()
+    ops._svc = ctl
+    return scm, ops
+
+
+def test_service_preflight_passes_on_a_healthy_048_install_and_sends_no_control():
+    scm, ops = _preflight_ops(Clock())
+    r = ops.service_preflight()
+    assert r["problems"] == [] and r["process_snapshot"].startswith("ok")
+    assert r["services"]["RoofSpanBackend"] == {"state": "running", "pid": 200, "start_type": "auto"}
+    assert not [c for c in scm.calls if c[0] in ("stop", "start", "set_fa", "terminate")]
+
+
+def test_service_preflight_reports_broken_primitives():
+    scm, ops = _preflight_ops(Clock())
+    scm.snapshot_error = 5
+    assert any("process snapshot failed" in p for p in ops.service_preflight()["problems"])
+    scm, ops = _preflight_ops(Clock())
+    scm.processes.pop(200)
+    assert any("RoofSpanBackend: running process 200 not visible" in p for p in ops.service_preflight()["problems"])
+    scm, ops = _preflight_ops(Clock())
+    scm.s["ThirdParty"] = {"state": S.RUNNING, "pid": 9, "deps": ["RoofSpanBackend"]}
+    assert any("non-RoofSpan service ThirdParty" in p for p in ops.service_preflight()["problems"])
+    scm, ops = _preflight_ops(Clock())
+    del scm.s["RoofSpanUpdateService"]
+    assert "RoofSpanUpdateService: not installed" in ops.service_preflight()["problems"]
+
+
+def test_upgrade_folders_get_admin_owner_and_protected_dacl_not_icacls_grant():
+    src = (WINDOWS / "upgrade" / "winops.py").read_text()
+    body = src[src.index("def protect_directory"):src.index("def owner_trusted")]
+    assert "SetNamedSecurityInfo" in body and "PROTECTED_DACL_SECURITY_INFORMATION" in body and "S-1-5-32-544" in body
+    assert '_run(["icacls"' not in body
+    assert 'PROTECTED_SDDL = "D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"' in src
+    co = (WINDOWS / "upgrade" / "coordinator.py").read_text()
+    assert "def _secure_state_dirs" in co and "self.ops.protect_directory(path)" in co and "os.remove(persistent)" in co
+    assert "owner_trusted(self.store.path)" in co
+
+
+def test_terminate_enables_sedebug_only_around_the_call():
+    src = (WINDOWS / "upgrade" / "svcctl.py").read_text()
+    body = src[src.index("    def terminate(self, pid: int)"):src.index("    def _terminate(self, pid: int)")]
+    assert "SE_DEBUG_NAME" in body and "finally:" in body and "AdjustTokenPrivileges(tok, False, prev)" in body and "1300" in body

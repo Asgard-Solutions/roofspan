@@ -4,6 +4,7 @@ a fake implementation; real behavior is exercised by the `transactional-upgrade`
 """
 from __future__ import annotations
 
+import ntpath
 import os
 import subprocess
 import urllib.request
@@ -17,6 +18,7 @@ BROKER_SERVICE = "RoofSpanUpdateBroker"  # on demand (Manual); must exist, need 
 REG_KEY = r"SOFTWARE\RoofSpan\Office\Upgrade"
 TASK_NAME = r"RoofSpan\UpgradeRecovery"
 UPGRADE_CODE = "{2B4DB236-63E2-4924-BC45-26B2EDE6D96F}"  # constants.wxi RoofSpanUpgradeCode
+PROTECTED_SDDL = "D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
 PRODUCT_PROPS = ("InstallSource", "PackageName", "LastUsedSource", "LocalPackage", "ProductName")
 
 
@@ -55,6 +57,47 @@ class WinOps:
 
     def start_service(self, name: str, timeout: int = 180) -> dict:
         return self.svc.start(name, timeout=timeout)
+
+    def service_preflight(self) -> dict:
+        """Read-only: SCM query/config access for every application service, the stop order matches the
+        installed dependencies, and the process snapshot used to confirm process exit works and sees each
+        running service's process. Problems are returned, never raised mid-way."""
+        from .svcctl import _exe_of
+        out, problems = {"services": {}, "problems": []}, []
+        try:
+            snap = self.svc.scm.snapshot()
+            out["process_snapshot"] = f"ok ({len(snap)} processes)"
+        except Exception as e:  # noqa: BLE001
+            snap, out["process_snapshot"] = None, f"failed: {e}"
+            problems.append(f"process snapshot failed ({e})")
+        position = {n: i for i, n in enumerate(STOP_ORDER)}
+        for name in SERVICES:
+            try:
+                d = self.svc.describe(name)
+            except Exception as e:  # noqa: BLE001
+                problems.append(f"{name}: cannot be queried ({e})")
+                continue
+            if not d.get("installed"):
+                problems.append(f"{name}: not installed")
+                continue
+            errs = [f"{k}: {v['error']}" for k, v in d.items() if isinstance(v, dict) and "error" in v]
+            problems += [f"{name}: {e}" for e in errs]
+            st, cfg = d.get("status") or {}, d.get("config") or {}
+            out["services"][name] = {"state": st.get("state"), "pid": st.get("pid"), "start_type": cfg.get("start_type")}
+            deps = d.get("active_dependents") if isinstance(d.get("active_dependents"), list) else []
+            for dep in deps:
+                if position.get(dep, -1) > position.get(name, -1):
+                    problems.append(f"{name}: running dependent {dep} would be stopped after it (stop order is wrong)")
+                elif dep not in position:
+                    problems.append(f"{name}: non-RoofSpan service {dep} depends on it and is running")
+            exe = ntpath.basename(_exe_of(cfg.get("binary_path") or "")).lower()
+            if snap is not None and st.get("state") == "running" and st.get("pid"):
+                p = snap.get(st["pid"])
+                if not p or (exe and p["name"].lower() != exe):
+                    problems.append(f"{name}: running process {st['pid']} not visible as {exe or 'its executable'} "
+                                    "in the process snapshot")
+        out["problems"] = problems
+        return out
 
     def describe_service(self, name: str) -> dict:
         return self.svc.describe(name)
@@ -142,11 +185,24 @@ class WinOps:
         return shutil.disk_usage(path).free
 
     def protect_directory(self, path: str) -> None:
-        """SYSTEM + Administrators only; inheritance removed (ordinary local users excluded)."""
+        """Owner Administrators + protected DACL SYSTEM/Administrators full control, propagated to existing
+        children. Replaces the old `icacls /grant:r`, which kept a planted owner and its explicit ACEs
+        (C:\ProgramData\RoofSpan inherits ProgramData's 'Users may create, CREATOR OWNER full control')."""
+        import win32security
         os.makedirs(path, exist_ok=True)
-        p = _run(["icacls", path, "/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F"])
-        if p.returncode != 0:
-            raise RuntimeError(f"could not protect {path} (icacls exit {p.returncode})")
+        sd = win32security.ConvertStringSecurityDescriptorToSecurityDescriptor(
+            PROTECTED_SDDL, win32security.SDDL_REVISION_1)
+        info = (win32security.OWNER_SECURITY_INFORMATION | win32security.DACL_SECURITY_INFORMATION
+                | win32security.PROTECTED_DACL_SECURITY_INFORMATION)
+        win32security.SetNamedSecurityInfo(path, win32security.SE_FILE_OBJECT, info,
+                                           win32security.ConvertStringSidToSid("S-1-5-32-544"), None,
+                                           sd.GetSecurityDescriptorDacl(), None)
+
+    def owner_trusted(self, path: str) -> bool:
+        """True when SYSTEM or Administrators own `path` (anything a standard user created is refused)."""
+        import win32security
+        sd = win32security.GetNamedSecurityInfo(path, win32security.SE_FILE_OBJECT, win32security.OWNER_SECURITY_INFORMATION)
+        return win32security.ConvertSidToStringSid(sd.GetSecurityDescriptorOwner()) in ("S-1-5-18", "S-1-5-32-544")
 
     def file_sddl(self, path: str) -> str:
         import win32security
@@ -183,8 +239,11 @@ class WinOps:
             winreg.SetValueEx(k, "CoordinatedVersion", 0, winreg.REG_SZ, version)
 
     def http_get(self, url: str, timeout: int = 10) -> tuple[int, str]:
+        # Loopback health checks must never go through the user's/WinINET proxy (urllib reads it from the
+        # registry on Windows and does not bypass 127.0.0.1 unless ProxyOverride lists it).
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         try:
-            with urllib.request.urlopen(url, timeout=timeout) as r:
+            with opener.open(url, timeout=timeout) as r:
                 return r.status, r.read(200000).decode("utf-8", "replace")
         except Exception as e:
             return getattr(e, "code", 0) or 0, ""

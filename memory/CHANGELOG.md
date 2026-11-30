@@ -1,5 +1,44 @@
 # RoofSpan Changelog
 
+## 2026-12-01 — P0 process-exit verification + end-to-end upgrade review (no version change)
+- **Root cause (field build 6609eb7, attempt 20261130211930005b):**
+  - All three stops succeeded; the Backend reached STOPPED in 17 s with exit codes 0.
+  - The process-exit check then called `OpenProcess` on the `NT SERVICE\RoofSpanBackend` process. The service-account DACL refuses an elevated administrator with error 5.
+  - The check failed instantly. No 30 s wait happened, which matches the timestamps 21:19:33 → 21:19:50. It reported "still running" with image `null`.
+- **Fix:** a Toolhelp process snapshot, which needs no access to the process.
+  - A missing or reused process ID counts as exited.
+  - Termination happens only for a genuinely lingering process with the same ID, the same executable and `services.exe` as parent, after a bounded wait, with `SeDebugPrivilege` enabled only for that call.
+  - Native errors are reported.
+- **New read-only service preflight** (also in `diagnose`): snapshot, service queries, process visibility, and dependency/stop-order consistency.
+- **End-to-end review fixes (iteration 150 and follow-ups):**
+  - `upgrade` and `upgrade-backups` now have Administrators as owner and a protected DACL (`SetNamedSecurityInfo`) instead of `icacls /grant:r`. The planted-file `roofspan-upgrade.exe` is removed before copying.
+  - A boot resume refuses an untrusted `state.json`.
+  - The new MSI's identity is checked in preflight.
+  - A very early preflight failure now ends `ROLLED_BACK` instead of `FAILED`.
+  - Abort restarts only the services this attempt stopped; each stop is persisted right away.
+  - Boot recovery starts PostgreSQL first.
+  - The previous-MSI reinstall uses `ROOFSPAN_COORDINATED=1`, from the original cached MSI when it is byte-identical.
+  - The recovery stop loop continues on to `msiexec /x`.
+  - `msiexec` 1618 is retried and 3010 is passed to Burn.
+  - Loopback health checks bypass proxies.
+  - `pg_restore` stderr goes to a file, so no pipe deadlock.
+- **Privilege-boundary hardening (iteration 151):**
+  - A planted, linked or junctioned `upgrade`/`upgrade-backups` tree, or one not owned by an administrator, is quarantined before any state is read.
+  - Resume validates every path in `state.json`.
+  - A pre-existing temp file is never reused.
+  - The relay is started on abort only if it was recorded as running.
+  - The original MSI is used for reinstall only if it is in the Package Cache.
+  - The previous SeDebugPrivilege state is restored, and ERROR_NOT_ALL_ASSIGNED is reported.
+- **Iteration 152 follow-ups:**
+  - An owner-stopped relay no longer turns a rollback into FAILED.
+  - An unlistable or uninspectable tree is untrusted.
+  - The tree is checked again after protection, which closes the check-then-create race; a persistent racer is refused.
+  - Quarantine names are unique, and a planted file named `upgrade` is quarantined.
+  - `run()` does not start a new attempt when the interrupted one is UNTRUSTED or FAILED.
+  - The state file is also validated for: database dump paths and names, the PostgreSQL tools folder, and `previous.msi` being the exact backup copy.
+- **Tests (Linux; Windows simulated):** Windows suite 472 passed / 128 skipped. Coordinator tests pass 29/29 against real PostgreSQL. Backend review suites pass 47/47. ruff F is clean. Coordinator tests pass 28/28 against real PostgreSQL. Review suites pass 47/47. NOT verified on Windows.
+- **Known open item:** an automatic update launched by the broker (0.5.x and later) may block on the broker stop inside the coordinated MSI. This does not affect the manual 0.4.8 → 0.5.0 run and needs a Windows check.
+
 ## 2026-12-01 — P0 service dependency conflict: field evidence confirms the fix already in place (no version change)
 - **Field evidence:** `sc enumdepend RoofSpanBackend` lists RoofSpanRelayConnector as RUNNING. `sc qc RoofSpanBackend` shows it depends on RoofSpanPostgreSQL. The Relay `outbox/lease` calls kept succeeding during the whole 120 s window, so the Relay Connector was never stopped. This matches the root cause found on 2026-11-30.
 - **The field build 01a496a predates that fix.** The current source already stops UpdateService → RelayConnector → Backend, keeps PostgreSQL running, starts Backend → RelayConnector → UpdateService, checks every control, and raises 1051 at once.
