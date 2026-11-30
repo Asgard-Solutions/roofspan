@@ -71,13 +71,11 @@ Scripts: `scripts/upgrade_rehearsal.sh` (A), `scripts/upgrade_rehearsal_incorrec
 - Source: the commit named in the latest handoff contains every application change (later commits only touch
   `memory/` and `test_reports/`; verify with `git diff --stat <RC commit> HEAD -- . ':!memory' ':!test_reports'` → empty).
   Note: the platform auto-save does not commit `package-lock.json`; it was committed explicitly in f5632fb.
-- Windows build fixes (2026-11-26/30):
-  - `roofspan-upgrade.exe` requests elevation (uac_admin). Its `--build-info` probe now uses `Invoke-BuildInfoProbe`
-    (ServicesBuild.psm1: Process.Start, no shell relaunch, output redirected, `__COMPAT_LAYER=RunAsInvoker`), so the JSON
-    is captured from a normal (non-admin) PowerShell window. Used by build_exes.ps1 and Test-InstallerArtifact.ps1.
-  - stage.ps1 writes `_stage\stage-status.json` (in_progress / failed with step + error / complete, source SHA, version).
-    build.ps1 runs stage.ps1 itself when the stage isn't complete for this commit and reports the real stage error;
-    `-NoAutoStage` disables that. One command is enough: `.\build.ps1 ...` (add `-UpdatePublicKey` for release).
+- Windows build P0 (2026-11-30, commit 484c072): roofspan-upgrade.exe is now asInvoker (uac_admin=False); run/resume/
+  uninstall verify an elevated token first and exit 4 with no changes otherwise. Build-info probe (ServicesBuild.psm1)
+  is CreateProcess-only, async streams, bounded timeout + tree kill, explicit failure classes; coordinator provenance
+  (roofspan-upgrade.build.json: SHA-256, source, version, fault flag) verified at compile, stage and package. Builds need
+  no admin; installs still do. Commands: windows/BUILD.md. NOT yet verified on a real Windows host.
 - Office (Windows): `windows/installer/stage.ps1` then `build.ps1` from a Git checkout of that commit (Node/yarn, .NET SDK,
   Python/PyInstaller, WiX). The guarded frontend build sets aside `frontend/.env*` and `REACT_APP_*`, builds with relative
   `/api`, strips preview-only scripts, stamps version + SHA and rejects preview/hosted addresses (PowerShell 5.1 and 7.x).

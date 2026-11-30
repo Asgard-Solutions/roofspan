@@ -28,42 +28,93 @@ do NOT need to activate `.venv`, manually run `pip`/`yarn`, or change PowerShell
     Installer" → x64 (stable permalink: https://go.microsoft.com/fwlink/?linkid=2124701). The small
     `MicrosoftEdgeWebview2Setup.exe` download bootstrapper is NOT accepted (it needs internet at install).
 
-## Canonical clean build
+## Privileges: building vs installing
+- **Building needs NO administrator rights.** Use a normal (non-elevated) Windows PowerShell 5.1, PowerShell 7 or
+  VS Developer PowerShell window. No UAC prompt or extra window may appear during a build; if one does, stop and
+  report it (it means an executable requested elevation).
+- **Installing, upgrading, repairing and uninstalling need administrator rights** (unchanged): RoofSpanSetup.exe is a
+  per-machine bundle and elevates through UAC once; it runs `roofspan-upgrade.exe` elevated. The ONSTART recovery
+  task and the update service run as LocalSystem.
+- `roofspan-upgrade.exe` has an **asInvoker** manifest. `--build-info` and `status` run as the caller (`status` reads ProgramData state, which is Administrators-only). `run`,
+  `resume` and `uninstall` check the process token and exit **4** ("must run elevated … No changes were made")
+  before touching anything when not elevated. Manual recovery: Administrator PowerShell →
+  `& C:\ProgramData\RoofSpan\upgrade\bin\roofspan-upgrade.exe resume` (the persistent copy the recovery task uses).
+
+## Canonical clean build (non-elevated PowerShell)
 ```powershell
+# 1) Prerequisites
+wix --version                      # 5.0.2
+node --version; yarn --version
+dotnet --version                   # .NET 8 SDK
+D:\AsgardSolutions\RoofSpan\.venv\Scripts\pyinstaller.exe --version
+Test-Path "D:\AsgardSolutions\Prerequisites\PostgreSQL\postgresql-16.14-2-windows-x64.exe"
+Test-Path "D:\AsgardSolutions\Prerequisites\WebView2\MicrosoftEdgeWebView2RuntimeInstallerX64.exe"
+
+# 2) Source + canonical version
 cd D:\AsgardSolutions\RoofSpan
+git pull --ff-only
+git status                         # must be clean
+git rev-parse HEAD                 # the release-candidate commit
+$Version = (Get-Content .\windows\VERSION -Raw).Trim(); $Version
 
-git checkout main
-git pull --ff-only origin main
-git status
-git rev-parse HEAD
-
-Remove-Item -Recurse -Force D:\AsgardSolutions\RoofSpan\_stage -ErrorAction SilentlyContinue
-Remove-Item -Recurse -Force D:\AsgardSolutions\RoofSpan\windows\installer\dist -ErrorAction SilentlyContinue
-
+# 3) Clean previous output
 cd D:\AsgardSolutions\RoofSpan\windows\installer
+Remove-Item ..\..\_stage -Recurse -Force -ErrorAction SilentlyContinue
+Remove-Item .\dist -Recurse -Force -ErrorAction SilentlyContinue
 
+# 4) Stage (services, upgrade coordinator, frontend, shell, icon, config)
 .\stage.ps1 -StageDir ..\..\_stage
 
-$Version = (Get-Content ..\VERSION -Raw).Trim()
+# 5) Confirm staging completed for THIS commit
+Get-Content ..\..\_stage\stage-status.json -Raw | ConvertFrom-Json   # state=complete, git_sha=HEAD, version=$Version
+Get-Content ..\..\_stage\upgrade\roofspan-upgrade.build.json -Raw | ConvertFrom-Json
+& ..\..\_stage\upgrade\roofspan-upgrade.exe --build-info; "exit=$LASTEXITCODE"   # JSON, exit=0, no UAC prompt
 
+# 6) Unsigned development/test installer (build.ps1 re-stages automatically if step 4 was skipped or failed;
+#    add -NoAutoStage to require a completed stage instead)
 .\build.ps1 `
   -Version $Version `
   -StageDir ..\..\_stage `
   -PostgresInstaller "D:\AsgardSolutions\Prerequisites\PostgreSQL\postgresql-16.14-2-windows-x64.exe" `
   -WebView2StandaloneInstaller "D:\AsgardSolutions\Prerequisites\WebView2\MicrosoftEdgeWebView2RuntimeInstallerX64.exe"
 ```
-
-`build.ps1` rejects a `-Version` that does not equal `windows\VERSION`. Change the checked-in version
-first; do not produce multiple customer builds with the same version or manually override release identity.
+`build.ps1` rejects a `-Version` that does not equal `windows\VERSION`. Production builds add
+`-UpdatePublicKey <pub.pem>` to stage.ps1 and `-SignCertThumbprint <thumbprint>` to build.ps1.
+`-AllowTestFaultInjection` exists only for the CI transactional-upgrade job (stage.ps1 `-TestFaultInjection`)
+and is refused together with signing.
 
 ## Verify artifacts
 ```powershell
-Get-Item `
-  ".\dist\RoofSpanOffice-$Version.msi", `
-  ".\dist\RoofSpanSetup-$Version.exe", `
-  ".\dist\RoofSpanSetup.exe" |
-Select-Object FullName,LastWriteTime,Length
+cd D:\AsgardSolutions\RoofSpan\windows\installer
+Get-Item ".\dist\RoofSpanOffice-$Version.msi", ".\dist\RoofSpanSetup-$Version.exe", ".\dist\RoofSpanSetup.exe",
+         ".\dist\build-metadata.json", ".\dist\SHA256SUMS.txt" | Select-Object Name, Length, LastWriteTime
+# Hashes in SHA256SUMS.txt match the files
+Get-Content .\dist\SHA256SUMS.txt | ForEach-Object {
+  $h, $n = $_ -split '\s+', 2
+  $a = (Get-FileHash ".\dist\$n" -Algorithm SHA256).Hash.ToLower()
+  "{0,-34} {1}" -f $n, $(if ($a -eq $h) { "OK" } else { "MISMATCH" })
+}
+# Metadata: version, source, upgrade coordinator provenance (fault_injection must be False)
+$m = Get-Content .\dist\build-metadata.json -Raw | ConvertFrom-Json
+$m.version; $m.git_sha; $m.upgrade_coordinator_build; $m.signed
+# Full artifact check (extracts the bundle, re-checks every embedded binary's identity)
+.\Test-InstallerArtifact.ps1 -DistDir .\dist -ExpectedVersion $Version -ExpectedGitSha (git rev-parse HEAD)
 ```
+
+## Install / upgrade acceptance (Administrator on the TEST machine)
+```powershell
+# Clean install or upgrade: double-click RoofSpanSetup-$Version.exe (one UAC prompt), or silently:
+Start-Process ".\RoofSpanSetup-$Version.exe" -ArgumentList "/quiet /log C:\Temp\roofspan-setup.log" -Verb RunAs -Wait
+# Five services: PostgreSQL + Backend + Relay connector + Update service (auto) and Update broker (on demand)
+Get-Service RoofSpanPostgreSQL, RoofSpanBackend, RoofSpanRelayConnector, RoofSpanUpdateService, RoofSpanUpdateBroker |
+  Select-Object Name, Status, StartType          # broker: Manual / Stopped until an update runs
+Invoke-RestMethod http://127.0.0.1:8001/api/version   # version = $Version
+& C:\ProgramData\RoofSpan\upgrade\bin\roofspan-upgrade.exe status   # state COMPLETE after an upgrade
+Get-Content C:\ProgramData\RoofSpan\logs\upgrade.log -Tail 40
+```
+Then: confirm existing companies, leads, jobs, photos and settings after an upgrade; uninstall via Settings → Apps
+(data under `C:\ProgramData\RoofSpan` is kept). Rollback and scheduled recovery are exercised by the CI
+transactional-upgrade job and `tests\Invoke-TransactionalUpgradeAcceptance.ps1`.
 
 ## What the scripts do for you (deterministic)
 - `stage.ps1`

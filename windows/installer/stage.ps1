@@ -25,7 +25,8 @@ $script:stageVersion = (Get-Content (Join-Path $PSScriptRoot "..\VERSION") -Raw)
 function Write-StageStatus([string]$State, [string]$ErrorText = "") {
   if (-not $script:stageStatusPath) { return }
   [ordered]@{ state = $State; step = $script:stageStep; git_sha = "$($script:stageSha)".Trim(); version = $script:stageVersion;
-              error = $ErrorText; updated = (Get-Date).ToString("o") } | ConvertTo-Json | Set-Content -Path $script:stageStatusPath -Encoding UTF8
+              fault_injection = [bool]$TestFaultInjection; error = $ErrorText; updated = (Get-Date).ToString("o") } |
+    ConvertTo-Json | Set-Content -LiteralPath $script:stageStatusPath -Encoding UTF8
 }
 trap { Write-StageStatus "failed" $_.Exception.Message; break }
 
@@ -159,6 +160,8 @@ $requiredStage = @(
   (Join-Path $services "roofspan-update-service\roofspan-update-service.exe"),
   (Join-Path $services "roofspan-update-broker\roofspan-update-broker.exe"),
   (Join-Path $services "services-build-manifest.json"),
+  (Join-Path $upgradeDir "roofspan-upgrade.exe"),
+  (Join-Path $upgradeDir "roofspan-upgrade.build.json"),
   (Join-Path $frontend "index.html"),
   (Join-Path $shell "RoofSpanOffice.exe"),
   (Join-Path $runtime "RoofSpan.ico"),
@@ -168,6 +171,11 @@ $script:stageStep = "final stage check"
 foreach ($p in $requiredStage) {
   if (-not (Test-Path $p)) { throw "Stage incomplete - missing '$p'. Staging did NOT complete." }
 }
+# The upgrade coordinator (separate Burn payload) must be the exact binary compiled in this run, for this source.
+$script:stageStep = "upgrade coordinator verification"
+Import-Module (Join-Path $PSScriptRoot "ServicesBuild.psm1") -Force
+$null = Assert-StagedUpgradeCoordinator -UpgradeDir $upgradeDir -ExpectedSha "$($script:stageSha)".Trim() `
+          -ExpectedVersion $script:stageVersion -AllowFaultInjection ([bool]$TestFaultInjection)
 
 $script:stageStep = "done"
 Write-StageStatus "complete"

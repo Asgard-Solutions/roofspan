@@ -24,4 +24,7 @@ a = Analysis(
 )
 pyz = PYZ(a.pure)
 exe = EXE(pyz, a.scripts, a.binaries, a.datas, [], name="roofspan-upgrade",
-          debug=False, strip=False, upx=False, console=True, uac_admin=True)
+          debug=False, strip=False, upx=False, console=True,
+          # asInvoker manifest: --build-info / status never prompt; run/resume/uninstall check the token
+          # themselves (upgrade_entry.is_elevated) and refuse before any change. Callers are all elevated.
+          uac_admin=False)

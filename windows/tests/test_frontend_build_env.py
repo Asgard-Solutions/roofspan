@@ -56,21 +56,6 @@ def test_version_is_release_candidate():
     assert eas["build"]["preview"]["autoIncrement"] is True and eas["build"]["production"]["autoIncrement"] is True
 
 
-def test_elevated_upgrade_coordinator_build_info_is_probed_in_console():
-    # roofspan-upgrade.spec requests elevation; a plain `& exe --build-info` from a non-admin shell is relaunched
-    # through UAC in another window and returns no JSON ("did not return build-info JSON. The binary may be stale").
-    assert "uac_admin=True" in (ROOT / "winbuild" / "roofspan-upgrade.spec").read_text()
-    mod = (ROOT / "installer" / "ServicesBuild.psm1").read_text()
-    probe = mod[mod.index("function Invoke-BuildInfoProbe"):mod.index("Export-ModuleMember")]
-    assert "UseShellExecute = $false" in probe and "RedirectStandardOutput = $true" in probe
-    assert 'EnvironmentVariables["__COMPAT_LAYER"] = "RunAsInvoker"' in probe
-    assert "Invoke-BuildInfoProbe" in mod[mod.index("Export-ModuleMember"):]
-    exes = (ROOT / "winbuild" / "build_exes.ps1").read_text()
-    assert "$probe = Invoke-BuildInfoProbe $ExePath" in exes and "@(& $ExePath --build-info)" not in exes.split("function Assert-ServiceBuildInfo")[1].split("function ")[0]
-    art = (ROOT / "installer" / "Test-InstallerArtifact.ps1").read_text()
-    assert "(Invoke-BuildInfoProbe $ucRun).Output" in art
-
-
 def test_stage_records_status_and_build_restages_when_incomplete():
     stage = (ROOT / "installer" / "stage.ps1").read_text()
     assert 'trap { Write-StageStatus "failed" $_.Exception.Message; break }' in stage
