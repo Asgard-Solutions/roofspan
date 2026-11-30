@@ -25,7 +25,8 @@ $script:stageVersion = (Get-Content (Join-Path $PSScriptRoot "..\VERSION") -Raw)
 function Write-StageStatus([string]$State, [string]$ErrorText = "") {
   if (-not $script:stageStatusPath) { return }
   [ordered]@{ state = $State; step = $script:stageStep; git_sha = "$($script:stageSha)".Trim(); version = $script:stageVersion;
-              error = $ErrorText; updated = (Get-Date).ToString("o") } | ConvertTo-Json | Set-Content -Path $script:stageStatusPath -Encoding UTF8
+              fault_injection = [bool]$TestFaultInjection; error = $ErrorText; updated = (Get-Date).ToString("o") } |
+    ConvertTo-Json | Set-Content -LiteralPath $script:stageStatusPath -Encoding UTF8
 }
 trap { Write-StageStatus "failed" $_.Exception.Message; break }
 

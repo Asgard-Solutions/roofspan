@@ -89,7 +89,12 @@ function Invoke-BuildInfoProbe {
     $errTask = $p.StandardError.ReadToEndAsync()
     if (-not $p.WaitForExit($TimeoutSeconds * 1000)) {
       try { & taskkill.exe /PID $p.Id /T /F 2>&1 | Out-Null } catch {}
-      try { if (-not $p.HasExited) { $p.Kill() } } catch {}
+      try {
+        if (-not $p.HasExited) {
+          # pwsh 7 / .NET Core: kill the whole tree; Windows PowerShell 5.1 (.NET Framework) has only Kill()
+          if ($p.GetType().GetMethod("Kill", [type[]]@([bool]))) { $p.Kill($true) } else { $p.Kill() }
+        }
+      } catch {}
       $null = $p.WaitForExit(10000)
       $r.Failure = "timeout"; $r.Detail = "no exit within $TimeoutSeconds s; process tree terminated"
       return $r
@@ -150,7 +155,7 @@ function Write-UpgradeProvenance([string]$UpgradeDir, [string]$Version, [string]
   $exe = Join-Path $UpgradeDir "roofspan-upgrade.exe"
   $path = Join-Path $UpgradeDir $script:UpgradeProvenanceName
   [ordered]@{ component = "roofspan-upgrade"; version = $Version; git_sha = $GitSha; fault_injection = $FaultInjection;
-              sha256 = (Get-ServiceExeSha256 $exe) } | ConvertTo-Json | Set-Content -Path $path -Encoding UTF8
+              sha256 = (Get-ServiceExeSha256 $exe) } | ConvertTo-Json | Set-Content -LiteralPath $path -Encoding UTF8
   return $path
 }
 

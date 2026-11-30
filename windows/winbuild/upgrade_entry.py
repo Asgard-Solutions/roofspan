@@ -97,7 +97,12 @@ def main(argv=None) -> int:
     from upgrade.winops import WinOps
 
     if args.cmd == "status":
-        st = StateStore(os.path.join(data_root, "upgrade")).load() or {}
+        try:
+            st = StateStore(os.path.join(data_root, "upgrade")).load() or {}
+        except PermissionError:
+            sys.stderr.write("roofspan-upgrade status: the upgrade state is readable by Administrators only; "
+                             "run it from an Administrator PowerShell.\n")
+            return EXIT_NOT_ELEVATED
         print(json.dumps({k: st.get(k) for k in ("attempt_id", "state", "target_version", "previous", "error",
                                                  "recovery_error", "backup_dir")}, default=str))
         return 0

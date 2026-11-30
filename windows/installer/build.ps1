@@ -25,6 +25,7 @@ $ErrorActionPreference = "Stop"
 
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 $versionFile = Join-Path $repoRoot "windows\VERSION"
+if ($AllowTestFaultInjection -and $SignCertThumbprint) { throw "-AllowTestFaultInjection cannot be combined with signing: production builds never contain fault injection." }
 $canonicalVersion = (Get-Content $versionFile -Raw).Trim()
 if (-not $Version) {
   $Version = $canonicalVersion
@@ -122,6 +123,7 @@ if (-not ($stageStatus -and $stageStatus.state -eq "complete" -and $stageStatus.
   Write-Host "==> Running stage.ps1 for this source now (pass -NoAutoStage to skip)."
   $stageArgs = @{ StageDir = $StageDir }
   if ($UpdatePublicKey) { $stageArgs["UpdatePublicKey"] = $UpdatePublicKey }
+  if ($AllowTestFaultInjection) { $stageArgs["TestFaultInjection"] = $true }
   try { & (Join-Path $PSScriptRoot "stage.ps1") @stageArgs }
   catch {
     $s = Get-StageStatus
@@ -161,17 +163,13 @@ if ($LASTEXITCODE -ne 0) { throw "Staged Office frontend rejected: it points at 
 Import-Module (Join-Path $PSScriptRoot "ServicesBuild.psm1") -Force
 $requiredServices = Get-RoofSpanRequiredServices
 $servicesManifest = Assert-ServicesBuildManifest -ServicesDir (Join-Path $StageDir "services") -Version $Version -GitSha $gitSha
+# A fault-injection stage (stage.ps1 -TestFaultInjection) may only be packaged with -AllowTestFaultInjection.
+$stageFault = [bool]$stageStatus.fault_injection
+if ($stageFault -and -not $AllowTestFaultInjection) { throw "The stage is a FAULT-INJECTION test build; refusing to package it without -AllowTestFaultInjection (never for production)." }
 foreach ($svcName in $requiredServices) {
   $svcExe = Join-Path $StageDir "services\$svcName\$svcName.exe"
-  $lines = @(& $svcExe --build-info)
-  if ($LASTEXITCODE -ne 0) { throw "Staged $svcName --build-info failed (exit $LASTEXITCODE). Remove _stage and run stage.ps1 again." }
-  $line = $lines | Where-Object { $_ -match '^\s*\{' } | Select-Object -Last 1
-  $bi = if ($line) { $line | ConvertFrom-Json } else { $null }
-  if (-not $bi -or $bi.service -ne $svcName -or $bi.build_sha -ne $gitSha -or $bi.version -ne $Version -or
-      $bi.build_contract -ne "roofspan-build-identity-v1" -or $bi.embedded -ne $true) {
-    throw "Staged $svcName build identity is stale or mismatched (expected SHA=$gitSha version=$Version; found $line). Remove _stage and run stage.ps1 again."
-  }
-  Write-Host "==> Verified staged $svcName build identity: SHA=$($bi.build_sha) version=$($bi.version)"
+  $bi = Assert-BuildInfo -ExePath $svcExe -Service $svcName -ExpectedSha $gitSha -ExpectedVersion $Version -ExpectedFaultInjection $stageFault
+  Write-Host "==> Verified staged $svcName build identity: SHA=$($bi.build_sha) version=$($bi.version) fault_injection=$($bi.fault_injection)"
 }
 
 if (-not (Test-Path $PostgresInstaller)) {
@@ -223,7 +221,6 @@ if ($SignCertThumbprint) { Invoke-Sign $msi "Office MSI" }
 
 # 2) Burn bundle -> customer-facing RoofSpanSetup.exe (WebView2 + PostgreSQL + Office MSI).
 $upgradeExe = Join-Path $StageDir "upgrade\roofspan-upgrade.exe"
-if ($AllowTestFaultInjection -and $SignCertThumbprint) { throw "-AllowTestFaultInjection cannot be combined with signing: production builds never contain fault injection." }
 # Independently re-verify the exact coordinator binary handed to Burn: provenance, SHA-256, embedded identity.
 $upgradeProvenance = Assert-StagedUpgradeCoordinator -UpgradeDir (Join-Path $StageDir "upgrade") -ExpectedSha $gitSha `
                        -ExpectedVersion $Version -AllowFaultInjection ([bool]$AllowTestFaultInjection)
