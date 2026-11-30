@@ -1,0 +1,14 @@
+{
+  "schema": "roofspan-update-signing-trust-v1",
+  "key_domain": "roofspan-windows-update-v1",
+  "fingerprint": "sha256 of the DER SubjectPublicKeyInfo (python windows/release/update_key.py inspect --public-key <pem>)",
+  "production": {
+    "status": "not_provisioned",
+    "key_id": null,
+    "public_key_sha256": null,
+    "public_key_pem": null,
+    "approved_by": null,
+    "approved_utc": null
+  },
+  "next": null
+}

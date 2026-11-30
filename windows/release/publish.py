@@ -40,7 +40,8 @@ def _utc(t: datetime.datetime) -> str:
 
 def build_manifest(*, version: str, installer_bytes: bytes, minimum_supported_version: str,
                    required: bool, signing_private_pem: str, release_notes: str | None = None,
-                   channel: str = "stable", now: datetime.datetime | None = None) -> dict:
+                   channel: str = "stable", now: datetime.datetime | None = None,
+                   signing_passphrase: str | None = None) -> dict:
     now = now or datetime.datetime.now(datetime.timezone.utc)
     m = Manifest(
         manifest_version=MANIFEST_VERSION, version=version,
@@ -49,7 +50,7 @@ def build_manifest(*, version: str, installer_bytes: bytes, minimum_supported_ve
         required=required, published_at=_utc(now), release_notes=release_notes,
         channel=channel, expires_at=_utc(now + MANIFEST_LIFETIME),
     )
-    m.signature = sign_manifest(m, signing_private_pem)
+    m.signature = sign_manifest(m, signing_private_pem, signing_passphrase)
     out = m.payload()
     out["signature"] = m.signature
     return out

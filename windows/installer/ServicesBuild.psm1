@@ -185,6 +185,40 @@ function Assert-StagedUpgradeCoordinator {
   return $prov
 }
 
+# Python for build tooling: ROOFSPAN_BUILD_PYTHON, else the repo .venv (has 'cryptography'), else PATH.
+function Get-BuildPython {
+  $venvPy = Join-Path (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path ".venv\Scripts\python.exe"
+  if ($env:ROOFSPAN_BUILD_PYTHON) { return $env:ROOFSPAN_BUILD_PYTHON }
+  if (Test-Path $venvPy) { return $venvPy }
+  return "python"
+}
+
+# Update verification PUBLIC key: windows\release\update_key.py is the single resolver/validator (see BUILD.md).
+# Returns the tool's JSON result; throws on configuration errors (exit 2); exit 3 (staged mismatch) is returned.
+function Invoke-UpdateKeyTool {
+  param(
+    [Parameter(Mandatory=$true)][ValidateSet("stage", "check-staged", "resolve")][string]$Command,
+    [string]$ConfigDir = "", [string]$Environment = "", [string]$PublicKey = ""
+  )
+  $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
+  $py = Get-BuildPython
+  $toolArgs = @((Join-Path $repoRoot "windows\release\update_key.py"), $Command)
+  if ($ConfigDir) { $toolArgs += @("--config-dir", $ConfigDir) }
+  if ($Environment) { $toolArgs += @("--environment", $Environment) }
+  if ($PublicKey) {
+    $pk = if ([System.IO.Path]::IsPathRooted($PublicKey)) { $PublicKey } else { Join-Path (Get-Location).Path $PublicKey }
+    $toolArgs += @("--public-key", [System.IO.Path]::GetFullPath($pk))
+  }
+  $out = @(& $py @toolArgs)
+  $code = $LASTEXITCODE
+  $line = $out | Where-Object { "$_" -match '^\s*\{' } | Select-Object -Last 1
+  if (-not $line) { throw "Update key check could not run ('$py' exit $code). Python with the 'cryptography' package is required (the repo .venv used for the service build has it)." }
+  $r = $line | ConvertFrom-Json
+  $r | Add-Member -NotePropertyName exit_code -NotePropertyValue $code -Force
+  if ($code -eq 0 -or $code -eq 3) { return $r }
+  throw "UPDATE KEY ERROR [$($r.code)]: $($r.message)"
+}
+
 Export-ModuleMember -Function Get-RoofSpanRequiredServices, Get-ServicesBuildManifestPath, Get-ServiceExeSha256,
   Write-ServicesBuildManifest, Assert-ServicesBuildManifest, Invoke-BuildInfoProbe, Assert-BuildInfo,
-  Write-UpgradeProvenance, Assert-StagedUpgradeCoordinator
+  Write-UpgradeProvenance, Assert-StagedUpgradeCoordinator, Invoke-UpdateKeyTool, Get-BuildPython

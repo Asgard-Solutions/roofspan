@@ -30,8 +30,18 @@ def _signing_message(m: Manifest) -> bytes:
     return KEY_DOMAIN.encode() + b"\n" + canonical_bytes(m.payload())
 
 
-def sign_manifest(m: Manifest, private_pem: str) -> str:
-    priv = serialization.load_pem_private_key(private_pem.encode(), password=None)
+def load_private_key(private_pem: str, passphrase: str | None = None) -> Ed25519PrivateKey:
+    try:
+        priv = serialization.load_pem_private_key(private_pem.encode(), password=passphrase.encode() if passphrase else None)
+    except (TypeError, ValueError):
+        raise ValueError("update-signing private key could not be loaded (wrong passphrase, or not a PEM private key)")
+    if not isinstance(priv, Ed25519PrivateKey):
+        raise ValueError("update-signing private key must be Ed25519")
+    return priv
+
+
+def sign_manifest(m: Manifest, private_pem: str, passphrase: str | None = None) -> str:
+    priv = load_private_key(private_pem, passphrase)
     return base64.b64encode(priv.sign(_signing_message(m))).decode()
 
 

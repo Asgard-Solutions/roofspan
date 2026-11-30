@@ -538,7 +538,10 @@ jobs:
           $iconStream = [IO.File]::Create((Join-Path $stage "runtime\RoofSpan.ico"))
           try { [System.Drawing.SystemIcons]::Application.Save($iconStream) } finally { $iconStream.Dispose() }
           Copy-Item windows/winbuild/config/* (Join-Path $stage "config-templates") -Recurse -Force
-          "-----BEGIN PUBLIC KEY-----`nPLACEHOLDER_CI_ONLY`n-----END PUBLIC KEY-----" | Set-Content (Join-Path $stage "config-templates\update_public_key.pem")
+          $env:ROOFSPAN_DEV_UPDATE_SIGNING_DIR = Join-Path $env:RUNNER_TEMP "dev-update-key-smoke"
+          python windows/release/update_key.py new-dev-key
+          python windows/release/update_key.py stage --environment development --config-dir (Join-Path $stage "config-templates")
+          if ($LASTEXITCODE -ne 0) { throw "could not stage the CI development update key" }
 
           $msi = Join-Path $work "RoofSpanOffice.msi"
           wix build .\windows\installer\RoofSpan.wxs -arch x64 -d "Version=$version" -d "StageDir=$stage" `
@@ -905,13 +908,19 @@ jobs:
           $ErrorActionPreference = "Stop"
           $pub = Join-Path $env:RUNNER_TEMP "update_public_key.pem"
           if ($env:UPDATE_PUBLIC_KEY_PEM) {
+            # Must equal the approved production key pinned in windows/release/update-signing-trust.json.
             Set-Content -Encoding ASCII -NoNewline -Path $pub -Value $env:UPDATE_PUBLIC_KEY_PEM
-            python -c "import sys; from cryptography.hazmat.primitives import serialization as s; from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey as K; k=s.load_pem_public_key(open(sys.argv[1],'rb').read()); sys.exit(0 if isinstance(k,K) else 1)" $pub
-            if ($LASTEXITCODE -ne 0) { throw "vars.ROOFSPAN_UPDATE_PUBLIC_KEY_PEM is not a valid Ed25519 public key PEM" }
-            Write-Host "Using the real update public key from vars.ROOFSPAN_UPDATE_PUBLIC_KEY_PEM"
+            "ROOFSPAN_UPDATE_KEY_ENVIRONMENT=Production" | Out-File -Append $env:GITHUB_ENV
+            Write-Host "Using the production update public key from vars.ROOFSPAN_UPDATE_PUBLIC_KEY_PEM"
           } else {
-            "-----BEGIN PUBLIC KEY-----`nPLACEHOLDER_CI_ONLY`n-----END PUBLIC KEY-----" | Set-Content -Encoding ASCII $pub
-            Write-Warning "NOT RELEASABLE: vars.ROOFSPAN_UPDATE_PUBLIC_KEY_PEM is not configured; staging a placeholder key"
+            # Ephemeral DEVELOPMENT key (never releasable); its private half never leaves this runner.
+            $dev = Join-Path $env:RUNNER_TEMP "dev-update-key"
+            python windows/release/update_key.py new-dev-key --dir $dev
+            if ($LASTEXITCODE -ne 0) { throw "could not create the CI development update key" }
+            Copy-Item (Join-Path $dev "update_public_key.pem") $pub -Force
+            "ROOFSPAN_UPDATE_KEY_ENVIRONMENT=Development" | Out-File -Append $env:GITHUB_ENV
+            "ROOFSPAN_DEV_UPDATE_SIGNING_DIR=$dev" | Out-File -Append $env:GITHUB_ENV
+            Write-Warning "NOT RELEASABLE: vars.ROOFSPAN_UPDATE_PUBLIC_KEY_PEM is not configured; using an ephemeral development update key"
           }
           "UPDATE_PUB_PATH=$pub" | Out-File -Append $env:GITHUB_ENV
           if ($env:SIGNING_PFX_BASE64) {
@@ -1261,8 +1270,12 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $pub = Join-Path $env:RUNNER_TEMP "update_public_key.pem"
-          "-----BEGIN PUBLIC KEY-----`nPLACEHOLDER_CI_ONLY`n-----END PUBLIC KEY-----" | Set-Content -Encoding ASCII $pub
+          $dev = Join-Path $env:RUNNER_TEMP "dev-update-key"
+          python windows/release/update_key.py new-dev-key --dir $dev
+          if ($LASTEXITCODE -ne 0) { throw "could not create the CI development update key" }
+          $env:ROOFSPAN_DEV_UPDATE_SIGNING_DIR = $dev
+          $env:ROOFSPAN_UPDATE_KEY_ENVIRONMENT = "Development"
+          $pub = Join-Path $dev "update_public_key.pem"
           $prev = (Get-Content windows/VERSION -Raw).Trim()
           $parts = $prev.Split('.'); $next = "$($parts[0]).$($parts[1]).$([int]$parts[2] + 1)"
           Push-Location windows/installer
