@@ -3029,3 +3029,8 @@ reminders = Office Home + Field My Day lists only (no email/push).
   orange highlights (active nav bar, header bottom line, "Office" label). Header actions readable via .rs-header-actions.
 - Field: theme navy headers + tab bar, C.brand blue buttons, C.accent orange active tab / "+ New".
 - Tested: iteration_144 (28 Office pages); 3 dark-text header items fixed after (JobDetail total, LeadDetail stage, "All settings").
+
+## 2026-11-27 — Windows update-signing configuration (no version change)
+- update_key.py resolver/validator + update-signing-trust.json (production NOT provisioned); stage/build/Test-InstallerArtifact
+  gates; make_manifest key/environment checks + self-verify; CI ephemeral dev keys; BUILD.md "Windows update signing".
+- Tests: Windows 369 passed / 106 skipped (Linux, simulated); testing agent iteration_146 100%. Actual Windows run outstanding.

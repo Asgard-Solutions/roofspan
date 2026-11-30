@@ -37,9 +37,9 @@ MIN_PASSPHRASE = 16
 
 
 class KeyError_(Exception):
-    def __init__(self, code: str, message: str, exit_code: int = 2):
+    def __init__(self, code: str, message: str, exit_code: int = 2, extra: dict | None = None):
         super().__init__(message)
-        self.code, self.message, self.exit_code = code, message, exit_code
+        self.code, self.message, self.exit_code, self.extra = code, message, exit_code, extra or {}
 
 
 def fingerprint(pub: Ed25519PublicKey) -> str:
@@ -100,7 +100,10 @@ def load_trust(path: str | None = None) -> dict:
                 raise KeyError_("TRUST_FILE_INVALID", f"{path}: '{slot}' has key data but status is not 'provisioned'.")
             out[slot] = None
             continue
-        pub = inspect_pem(e.get("public_key_pem") or "", f"update-signing-trust.json {slot}")
+        try:
+            pub = inspect_pem(e.get("public_key_pem") or "", f"update-signing-trust.json {slot}")
+        except KeyError_ as err:
+            raise KeyError_("TRUST_FILE_INVALID", f"{path}: [{err.code}] {err.message}")
         fp = fingerprint(pub)
         if fp != str(e.get("public_key_sha256", "")).lower():
             raise KeyError_("TRUST_FILE_INVALID", f"{path}: '{slot}' public_key_sha256 does not match its PEM "
@@ -205,14 +208,14 @@ def check_staged(config_dir: str, **kw) -> dict:
     present = _staged_key_files(config_dir)
     if present != sorted(r["_files"]):
         raise KeyError_("STAGED_KEY_MISMATCH", f"staged update key files {present or 'none'} != expected "
-                        f"{sorted(r['_files'])}; re-run stage.ps1.", 3)
+                        f"{sorted(r['_files'])}; re-run stage.ps1.", 3, _public(r))
     for name, data in r["_files"].items():
         with open(os.path.join(config_dir, name), "rb") as f:
             staged = f.read()
         if hashlib.sha256(staged).hexdigest() != hashlib.sha256(data).hexdigest():
             raise KeyError_("STAGED_KEY_MISMATCH", f"staged {name} (sha256 {hashlib.sha256(staged).hexdigest()}) is not "
                             f"the selected {r['environment']} key (sha256 {hashlib.sha256(data).hexdigest()}); it was "
-                            "modified or staged with a different key. Re-run stage.ps1.", 3)
+                            "modified or staged with a different key. Re-run stage.ps1.", 3, _public(r))
     return r
 
 
@@ -254,6 +257,7 @@ def provision_production(out_dir: str) -> dict:
                              serialization.BestAvailableEncryption(pw.encode()))
     with open(os.path.join(out_dir, PROD_PRIVATE), "wb") as f:
         f.write(enc)
+    _owner_only(os.path.join(out_dir, PROD_PRIVATE))
     with open(os.path.join(out_dir, PROD_PUBLIC), "wb") as f:
         f.write(canonical_pem(priv.public_key()))
     return {"public_key": os.path.join(out_dir, PROD_PUBLIC), "private_key": os.path.join(out_dir, PROD_PRIVATE),
@@ -309,6 +313,7 @@ def new_dev_key(directory: str | None = None) -> dict:
     with open(os.path.join(d, DEV_PRIVATE), "wb") as f:
         f.write(priv.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
                                    serialization.NoEncryption()))
+    _owner_only(os.path.join(d, DEV_PRIVATE))
     with open(pub_path, "wb") as f:
         f.write(canonical_pem(priv.public_key()))
     fp = fingerprint(priv.public_key())
@@ -316,6 +321,11 @@ def new_dev_key(directory: str | None = None) -> dict:
         json.dump({"purpose": "DEVELOPMENT AND TEST ONLY - never production", "key_domain": KEY_DOMAIN,
                    "public_key_sha256": fp}, f, indent=2)
     return {"created": True, "dir": d, "public_key_sha256": fp}
+
+
+def _owner_only(path: str) -> None:
+    if os.name != "nt":  # Windows: %LOCALAPPDATA% / the release medium are already user-only
+        os.chmod(path, 0o600)
 
 
 def _public(r: dict) -> dict:
@@ -363,7 +373,7 @@ def main(argv=None) -> int:
         else:
             out = promote_next()
     except KeyError_ as e:
-        print(json.dumps({"ok": False, "code": e.code, "message": e.message}))
+        print(json.dumps({**e.extra, "ok": False, "code": e.code, "message": e.message}))
         return e.exit_code
     print(json.dumps({"ok": True, **out}))
     return 0
