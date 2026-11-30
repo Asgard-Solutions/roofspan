@@ -191,7 +191,7 @@ class Coordinator:
             conn = Conn(url["host"], url["port"], "postgres", password, "postgres", True)
         else:
             conn = Conn(url["host"], url["port"], url["user"], url["password"], url["dbname"], False)
-        return Pg(conn, c["bin_dir"], self.st["backup_dir"], self.log)
+        return Pg(conn, c["bin_dir"], self.st.get("backup_dir") or os.path.join(self.data_root, "upgrade"), self.log)
 
     # -- entry points ------------------------------------------------------------------------------------
     def run(self, new_msi: str, target_version: str, previous_msi: str | None = None) -> str:
@@ -265,6 +265,11 @@ class Coordinator:
                          "business_db": url["dbname"]}
         self.st["backup_dir"] = os.path.join(self.data_root, "upgrade-backups", self.st["attempt_id"])
         self.ops.protect_directory(self.st["backup_dir"])
+        # Prove every native primitive the service shutdown relies on works BEFORE anything is stopped.
+        self.st["service_preflight"] = check = self.ops.service_preflight()
+        self.log.info("service preflight: %s", check)
+        if check.get("problems"):
+            raise UpgradeError("service preflight failed: " + "; ".join(check["problems"]))
         with self._pg() as pg:
             if pg.server_version_num() < 130000:
                 raise UpgradeError("PostgreSQL is older than 13")
@@ -409,9 +414,12 @@ class Coordinator:
         if _fault("health") and new:
             raise UpgradeError("injected health-check failure")
         checks = {}
-        with self._pg() as pg:
-            pg.query("SELECT 1", dbname=self.st["pg"]["business_db"])
-        checks["postgresql"] = "ok"
+        if "pg" in self.st:
+            with self._pg() as pg:
+                pg.query("SELECT 1", dbname=self.st["pg"]["business_db"])
+            checks["postgresql"] = "ok"
+        else:   # PREFLIGHT failed before the database settings were read; the API check below still proves it
+            checks["postgresql"] = "not checked directly (early preflight failure)"
         if new:
             p = self.ops.run_exe([self._exe("roofspan-backend"), "--schema-status"], timeout=300)
             status = json.loads(p.stdout.strip().splitlines()[-1]) if p.returncode == 0 and p.stdout.strip() else {}

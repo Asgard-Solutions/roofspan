@@ -4,6 +4,7 @@ a fake implementation; real behavior is exercised by the `transactional-upgrade`
 """
 from __future__ import annotations
 
+import ntpath
 import os
 import subprocess
 import urllib.request
@@ -55,6 +56,46 @@ class WinOps:
 
     def start_service(self, name: str, timeout: int = 180) -> dict:
         return self.svc.start(name, timeout=timeout)
+
+    def service_preflight(self) -> dict:
+        """Read-only: SCM query/config access for every application service, the stop order matches the
+        installed dependencies, and the process snapshot used to confirm process exit works and sees each
+        running service's process. Problems are returned, never raised mid-way."""
+        from .svcctl import _exe_of
+        out, problems = {"services": {}, "problems": []}, []
+        try:
+            snap = self.svc.scm.snapshot()
+            out["process_snapshot"] = f"ok ({len(snap)} processes)"
+        except Exception as e:  # noqa: BLE001
+            snap, out["process_snapshot"] = None, f"failed: {e}"
+            problems.append(f"process snapshot failed ({e})")
+        position = {n: i for i, n in enumerate(STOP_ORDER)}
+        for name in SERVICES:
+            try:
+                d = self.svc.describe(name)
+            except Exception as e:  # noqa: BLE001
+                problems.append(f"{name}: cannot be queried ({e})")
+                continue
+            if not d.get("installed"):
+                problems.append(f"{name}: not installed")
+                continue
+            errs = [f"{k}: {v['error']}" for k, v in d.items() if isinstance(v, dict) and "error" in v]
+            problems += [f"{name}: {e}" for e in errs]
+            st, cfg = d.get("status") or {}, d.get("config") or {}
+            out["services"][name] = {"state": st.get("state"), "pid": st.get("pid"), "start_type": cfg.get("start_type")}
+            for dep in d.get("active_dependents") or []:
+                if isinstance(d.get("active_dependents"), list) and position.get(dep, -1) > position.get(name, -1):
+                    problems.append(f"{name}: running dependent {dep} would be stopped after it (stop order is wrong)")
+                elif dep not in position:
+                    problems.append(f"{name}: non-RoofSpan service {dep} depends on it and is running")
+            exe = ntpath.basename(_exe_of(cfg.get("binary_path") or "")).lower()
+            if snap is not None and st.get("state") == "running" and st.get("pid"):
+                p = snap.get(st["pid"])
+                if not p or (exe and p["name"].lower() != exe):
+                    problems.append(f"{name}: running process {st['pid']} not visible as {exe or 'its executable'} "
+                                    "in the process snapshot")
+        out["problems"] = problems
+        return out
 
     def describe_service(self, name: str) -> dict:
         return self.svc.describe(name)

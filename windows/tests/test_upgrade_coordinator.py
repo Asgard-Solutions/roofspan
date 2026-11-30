@@ -124,6 +124,10 @@ class FakeOps:
             self.services[n] = "stopped"
         return {"service": n, "requested": "stop", "outcome": "stopped"}
 
+    def service_preflight(self):
+        self.calls.append(("service_preflight",))
+        return {"problems": [self.fail["preflight"]] if self.fail.get("preflight") else [], "process_snapshot": "ok"}
+
     def suspend_failure_actions(self, n):
         self.calls.append(("suspend", n))
         return {"ResetPeriod": 86400, "Actions": [[1, 10000]] * 3}
@@ -456,3 +460,23 @@ def test_no_backend_start_without_postgresql_and_no_relay_without_backend(env, t
     starts = [x[1] for x in ops.calls if isinstance(x, tuple) and x[0] == "start"]
     after_install = starts[starts.index("RoofSpanBackend"):]
     assert after_install.index("RoofSpanBackend") < after_install.index("RoofSpanRelayConnector")
+
+
+
+def test_service_preflight_problem_stops_before_any_service_is_touched(env, tmp_path):
+    c, ops, data, cfg = env(preflight="process snapshot failed (Windows error 5)")
+    before = _snapshot()
+    assert c.run(str(tmp_path / "new.msi"), NEW) == "ROLLED_BACK", c.st.get("recovery_error")
+    assert "service preflight failed" in c.st["error"]
+    assert not [x for x in ops.calls if isinstance(x, tuple) and x[0] == "stop"] and _snapshot() == before
+
+
+def test_very_early_preflight_failure_is_rolled_back_not_failed(env, tmp_path):
+    c, ops, data, cfg = env()
+    path = c.config_path
+    os.rename(path, path + ".hidden")     # roofspan.env missing -> PREFLIGHT fails before DB settings are read
+    try:
+        assert c.run(str(tmp_path / "new.msi"), NEW) == "ROLLED_BACK", c.st.get("recovery_error")
+        assert "roofspan.env is missing" in c.st["error"] and _msi_calls(ops) == []
+    finally:
+        os.rename(path + ".hidden", path)

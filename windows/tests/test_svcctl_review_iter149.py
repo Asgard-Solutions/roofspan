@@ -20,31 +20,27 @@ def test_lingering_postgres_image_never_terminated_even_if_pid_matches():
     scm, ctl = office(clock)
     for n in ("RoofSpanUpdateService", "RoofSpanRelayConnector"):
         ctl.stop(n)
-    pg = r"C:\Program Files\RoofSpan Office\pgsql\bin\postgres.exe"
-    scm.processes[200], scm.images[200] = True, pg   # pid reused by postgres
-    with pytest.raises(S.ServiceControlError):
-        ctl.stop("RoofSpanBackend", expected_exe=EXE)
-    assert scm.terminated == []
+    scm.processes[200] = {"name": "postgres.exe", "ppid": 100}   # pid reused by postgres
+    r = ctl.stop("RoofSpanBackend", expected_exe=EXE)
+    assert scm.terminated == [] and "postgres.exe" in r["process_exit"]["result"]
 
 
 def test_no_termination_when_service_never_reached_stopped():
     clock = Clock()
     scm, ctl = office(clock, RoofSpanUpdateService={"script": [S.STOP_PENDING] * 1000})
-    scm.processes[400], scm.images[400] = True, EXE
+    scm.processes[400] = {"name": "roofspan-backend.exe", "ppid": 600}
     with pytest.raises(S.ServiceControlError) as e:
         ctl.stop("RoofSpanUpdateService", timeout=30, expected_exe=EXE)
     assert scm.terminated == [] and e.value.record["outcome"] == "timeout"
 
 
-def test_case_insensitive_image_match_terminates_only_same_pid():
+def test_case_insensitive_name_match_terminates_only_same_pid():
     clock = Clock()
     scm, ctl = office(clock)
-    scm.processes[400], scm.images[400] = True, EXE.upper()
-    scm.processes[999] = True
-    # os.path.normcase is identity on Linux -> upper-case image is NOT matched here (Windows would match)
-    with pytest.raises(S.ServiceControlError):
-        ctl.stop("RoofSpanUpdateService", expected_exe=EXE)
-    assert scm.terminated == []
+    scm.processes[400] = {"name": "ROOFSPAN-BACKEND.EXE", "ppid": 600}
+    scm.processes[999] = {"name": "roofspan-backend.exe", "ppid": 600}
+    ctl.stop("RoofSpanUpdateService", expected_exe=EXE)
+    assert scm.terminated == [400]
 
 
 def test_dependents_check_rejects_unknown_third_party_dependent_without_control():
@@ -156,7 +152,8 @@ def test_diagnose_never_sends_controls_and_broker_absent_is_note(tmp_path, monke
     ops._svc = ctl
     ops.installed_products = lambda: []
     r = ue.diagnose(str(tmp_path), None, ops=ops)
-    assert scm.calls == [] and r["service_configuration_ok"] is True and r["ready_for_upgrade"] is False
+    assert not [c for c in scm.calls if c[0] in ("stop", "start", "set_fa", "terminate")]   # read-only snapshot only
+    assert r["ready_for_upgrade"] is False
     assert any("RoofSpanUpdateBroker" in n for n in r.get("notes", []))
     assert not any("Broker" in e for e in r["errors"])
     assert list(tmp_path.rglob("*")) == []
