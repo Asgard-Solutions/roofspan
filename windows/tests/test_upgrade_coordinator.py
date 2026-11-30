@@ -85,6 +85,10 @@ def _snapshot():
     return rev, rows, tables
 
 
+def _msi_calls(ops):
+    return [x for x in ops.calls if isinstance(x, list)]
+
+
 class FakeOps:
     def __init__(self, root: Path, fail: dict):
         self.root, self.fail = root, fail
@@ -104,10 +108,27 @@ class FakeOps:
         return f'"{self.bindir}/pg_ctl.exe" runservice -N "{n}" -D "C:\\data"'
 
     def stop_service(self, n):
+        self.calls.append(("stop", n))
+        if self.fail.get("stop") == n:
+            from upgrade.svcctl import ServiceControlError
+            raise ServiceControlError(n, "stop", None, "still stop_pending after 120s", {"service": n, "outcome": "timeout"})
+        if n == "RoofSpanBackend" and self.services.get("RoofSpanRelayConnector") == "running":
+            from upgrade.svcctl import ERROR_DEPENDENT_SERVICES_RUNNING, ServiceControlError
+            raise ServiceControlError(n, "stop", ERROR_DEPENDENT_SERVICES_RUNNING)   # real SCM rule
         if n in self.services:
             self.services[n] = "stopped"
+        return {"service": n, "requested": "stop", "outcome": "stopped"}
+
+    def suspend_failure_actions(self, n):
+        self.calls.append(("suspend", n))
+        return {"ResetPeriod": 86400, "Actions": [[1, 10000]] * 3}
+
+    def restore_failure_actions(self, n, saved):
+        self.calls.append(("restore", n))
+        return "restored"
 
     def start_service(self, n):
+        self.calls.append(("start", n))
         self.services[n] = "running"
         if n == "RoofSpanBackend":
             log = self.root / "data" / "logs" / "backend-service.log"
@@ -267,7 +288,7 @@ def test_unverifiable_backup_stops_before_install_or_migration(env, tmp_path):
     c, ops, data, _ = env(backup_corrupt=True)
     before = _snapshot()
     assert c.run(str(tmp_path / "new.msi"), NEW) == "ROLLED_BACK"
-    assert ops.calls == [] and _snapshot() == before and ops.installed["version"] == PREV
+    assert _msi_calls(ops) == [] and _snapshot() == before and ops.installed["version"] == PREV
     st = json.loads((data / "upgrade" / "state.json").read_text())
     assert "not fully readable" in st["error"] or "does not contain every row" in st["error"]
     assert "INSTALLING" not in [h["state"] for h in st["history"]]
@@ -275,7 +296,7 @@ def test_unverifiable_backup_stops_before_install_or_migration(env, tmp_path):
 
 def test_insufficient_disk_space_stops_in_preflight(env, tmp_path):
     c, ops, _, _ = env(free=1)
-    assert c.run(str(tmp_path / "new.msi"), NEW) == "ROLLED_BACK" and ops.calls == []
+    assert c.run(str(tmp_path / "new.msi"), NEW) == "ROLLED_BACK" and _msi_calls(ops) == []
 
 
 def test_failed_health_check_triggers_recovery(env, tmp_path):
@@ -313,3 +334,27 @@ def test_successful_upgrade_checks_update_broker(env, tmp_path):
     c, ops, data, cfg = env()
     assert c.run(str(tmp_path / "new.msi"), NEW) == "COMPLETE"
     assert c.st["health_new"]["update_broker"] == "registered"
+
+
+
+def test_services_stop_dependents_first_and_recovery_actions_restored(env, tmp_path):
+    c, ops, data, cfg = env()
+    assert c.run(str(tmp_path / "new.msi"), NEW) == "COMPLETE"
+    stops = [x[1] for x in ops.calls if isinstance(x, tuple) and x[0] == "stop"][:3]
+    assert stops == ["RoofSpanUpdateService", "RoofSpanRelayConnector", "RoofSpanBackend"]
+    first_stop = ops.calls.index(("stop", "RoofSpanUpdateService"))
+    assert all(ops.calls.index(("suspend", s)) < first_stop for s in ("RoofSpanBackend", "RoofSpanRelayConnector", "RoofSpanUpdateService"))
+    assert ("restore", "RoofSpanBackend") in ops.calls and len(c.st["service_control"]) >= 6
+    assert ops.services["RoofSpanPostgreSQL"] == "running"
+
+
+def test_backend_stop_timeout_aborts_before_any_change(env, tmp_path):
+    c, ops, data, cfg = env(stop="RoofSpanBackend")
+    before = _snapshot()
+    assert c.run(str(tmp_path / "new.msi"), NEW) == "ROLLED_BACK"
+    assert "RoofSpanBackend" in c.st["error"] and "stop_pending" in c.st["error"]
+    assert not any(isinstance(x, list) and x[:1] == ["/i"] for x in ops.calls)        # no MSI install
+    assert c.st.get("migrated") is None and _snapshot() == before
+    assert c.st["service_control"][-1].get("error") or any(r.get("error") for r in c.st["service_control"])
+    assert all(ops.services[s] == "running" for s in ("RoofSpanBackend", "RoofSpanRelayConnector", "RoofSpanUpdateService"))
+    assert ("restore", "RoofSpanBackend") in ops.calls

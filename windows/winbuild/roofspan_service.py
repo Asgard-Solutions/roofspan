@@ -29,8 +29,6 @@ import logging
 import logging.handlers
 import os
 import sys
-import threading
-import time
 import traceback
 
 import build_identity
@@ -180,7 +178,7 @@ def make_service_class(svc_name: str, svc_display: str, worker_factory, log_file
             self._log = get_logger(svc_name, log_filename)
 
         def SvcStop(self):
-            self.ReportServiceStatus(win32service.SERVICE_STOP_PENDING)
+            self.ReportServiceStatus(win32service.SERVICE_STOP_PENDING, waitHint=45000)
             self._log.info("SCM SERVICE_CONTROL_STOP received")
             try:
                 if self._worker is not None:
@@ -221,6 +219,8 @@ def make_service_class(svc_name: str, svc_display: str, worker_factory, log_file
                 self._log.info("%s RUNNING", svc_name)
                 win32event.WaitForSingleObject(self._stop_evt, win32event.INFINITE)
                 self._worker.wait(30)
+                if getattr(self._worker, "_thread", None) is not None and self._worker._thread.is_alive():
+                    self._log.warning("%s worker still running after 30 s; reporting STOPPED anyway", svc_name)
                 self._log.info("%s stopped cleanly", svc_name)
             except Exception:  # noqa: BLE001
                 tb = traceback.format_exc()

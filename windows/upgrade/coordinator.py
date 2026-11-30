@@ -32,7 +32,7 @@ from .pgops import (
     sha256_file,
 )
 from . import previous_msi
-from .winops import BROKER_SERVICE, PG_SERVICE, SERVICES
+from .winops import BROKER_SERVICE, PG_SERVICE, SERVICES, STOP_ORDER
 
 STATES = ("PREFLIGHT", "BACKING_UP", "BACKUP_VERIFIED", "SERVICES_STOPPED", "INSTALLING", "MIGRATING",
           "STARTING", "HEALTH_CHECKING", "COMPLETE", "RESTORING", "ROLLED_BACK", "FAILED")
@@ -113,6 +113,50 @@ class Coordinator:
         self.st.setdefault("steps_done", []).append(step)
         self.store.save(self.st, f"step {step}")
 
+    # -- services ---------------------------------------------------------------------------------------
+    def _svc(self, op: str, name: str) -> dict:
+        """One recorded service control. Failures keep their native diagnostic record in state.json."""
+        try:
+            rec = (self.ops.stop_service if op == "stop" else self.ops.start_service)(name) or {"service": name, "requested": op}
+        except Exception as e:
+            rec = {**(getattr(e, "record", None) or {"service": name, "requested": op}), "error": str(e)[:600]}
+            self.st.setdefault("service_control", []).append(rec)
+            self.store.save(self.st, f"{op} {name} failed")
+            self.log.error("service %s %s failed: %s | transitions=%s", op, name, e, rec.get("transitions"))
+            raise
+        self.st.setdefault("service_control", []).append(rec)
+        self.log.info("service %s %s: %s (initial %s, %ss)", op, name, rec.get("outcome"), rec.get("initial"), rec.get("elapsed_s"))
+        return rec
+
+    def _stop_app_services(self) -> None:
+        """Quiesce every application writer: dependents first (STOP_ORDER). PostgreSQL stays running for
+        the backup. Automatic restart-on-failure is suspended first so a crash during shutdown cannot bring
+        an old service back mid-upgrade (best effort; a restart is still detected before any change)."""
+        saved = self.st.setdefault("failure_actions", {})
+        for name in SERVICES:
+            if name not in saved:
+                try:
+                    fa = self.ops.suspend_failure_actions(name)
+                    if fa is not None:
+                        saved[name] = fa
+                except Exception as e:  # noqa: BLE001
+                    self.st.setdefault("warnings", []).append(f"could not suspend recovery actions of {name}: {e}"[:300])
+        self.store.save(self.st, "service recovery actions suspended")
+        for name in STOP_ORDER:
+            self._svc("stop", name)
+
+    def _start_app_services(self) -> None:
+        for name in SERVICES:
+            self._svc("start", name)
+
+    def _restore_failure_actions(self) -> None:
+        for name, fa in (self.st.get("failure_actions") or {}).items():
+            try:
+                outcome = self.ops.restore_failure_actions(name, fa)
+            except Exception as e:  # noqa: BLE001
+                outcome = f"error: {e}"[:300]
+            self.st.setdefault("failure_actions_restore", {})[name] = outcome
+
     @property
     def config_path(self) -> str:
         return os.path.join(self.data_root, "config", "roofspan.env")
@@ -166,12 +210,12 @@ class Coordinator:
             if _fault("hang_after_migration"):
                 time.sleep(24 * 3600)
             self._to("STARTING")
-            for s in SERVICES:
-                self.ops.start_service(s)
+            self._start_app_services()
             self._to("HEALTH_CHECKING")
             self._health(self.st["target_version"], new=True)
             self.ops.set_coordinated_version(self.st["target_version"])
             self.ops.remove_recovery_task()
+            self._restore_failure_actions()
             self._to("COMPLETE")
         except Exception as e:
             self.st["error"] = str(e)[:2000]
@@ -196,7 +240,7 @@ class Coordinator:
         if self.ops.service_status(PG_SERVICE) is None:
             raise UpgradeError("RoofSpanPostgreSQL service is not installed")
         if self.ops.service_status(PG_SERVICE) != "running":
-            self.ops.start_service(PG_SERVICE)
+            self._svc("start", PG_SERVICE)
         bin_dir = pg_bin_from_image_path(self.ops.service_image_path(PG_SERVICE) or "")
         if not os.path.isfile(self.config_path):
             raise UpgradeError("roofspan.env is missing; nothing to upgrade safely")
@@ -254,8 +298,7 @@ class Coordinator:
 
     # -- BACKING_UP / BACKUP_VERIFIED ------------------------------------------------------------------------
     def _backup(self) -> None:
-        for s in SERVICES:
-            self.ops.stop_service(s)
+        self._stop_app_services()
         bdir = self.st["backup_dir"]
         msi_copy = os.path.join(bdir, "previous.msi")
         shutil.copy2(self.st["previous"]["msi_source"], msi_copy)
@@ -382,7 +425,7 @@ class Coordinator:
             if self.ops.service_status(BROKER_SERVICE) is None:
                 raise UpgradeError(f"{BROKER_SERVICE} is not registered (on-demand update broker)")
             checks["update_broker"] = "registered"
-        self.ops.start_service("RoofSpanRelayConnector")
+        self._svc("start", "RoofSpanRelayConnector")
         time.sleep(15)
         if self.ops.service_status("RoofSpanRelayConnector") != "running":
             raise UpgradeError("RoofSpanRelayConnector did not stay running")
@@ -394,14 +437,15 @@ class Coordinator:
         self.st["error"] = str(err)[:2000]
         self.log.error("upgrade %s stopped before any change: %s", self.st.get("attempt_id"), self.st["error"])
         try:
-            for s in SERVICES:
-                self.ops.start_service(s)
+            self._start_app_services()
             prev = self.st.get("previous", {})
             self._health(prev.get("version", "") if prev.get("build_sha") != "unknown" else "", new=False)
             self.ops.remove_recovery_task()
+            self._restore_failure_actions()
             self._to("ROLLED_BACK", "no changes were made")
         except Exception as e2:
             self.st["recovery_error"] = str(e2)[:2000]
+            self._restore_failure_actions()
             self._to("FAILED", "previous services did not come back")
 
     def _recover(self) -> None:
@@ -413,8 +457,8 @@ class Coordinator:
                 manifest = json.load(f)
             if manifest.get("attempt_id") != self.st["attempt_id"] or manifest.get("verified") is not True:
                 raise UpgradeError("backup manifest does not belong to this attempt; refusing to restore")
-            for s in SERVICES:
-                self.ops.stop_service(s)
+            for s in STOP_ORDER:
+                self._svc("stop", s)
             prev = self.st["previous"]
             installed = self.ops.installed_product()
             if not self._step_done("remove_new") and installed and installed["version"] != prev["version"]:
@@ -439,15 +483,16 @@ class Coordinator:
                 rc = self.ops.msiexec(["/i", prev["msi"]], os.path.join(self.st["backup_dir"], "reinstall-previous.log"))
                 if rc not in (0, 3010):
                     raise UpgradeError(f"could not reinstall the previous version (msiexec exit {rc})")
-            for s in SERVICES:
-                self.ops.start_service(s)
+            self._start_app_services()
             # Builds before the immutable build identity may report a stale config version; only compare
             # the reported version when the previous build exposed --build-info.
             self._health(prev["version"] if prev.get("build_sha") != "unknown" else "", new=False)
             self.ops.remove_recovery_task()
+            self._restore_failure_actions()
             self._to("ROLLED_BACK", "previous version, data and configuration restored")
         except Exception as e:
             self.st["recovery_error"] = str(e)[:2000]
+            self._restore_failure_actions()
             self.log.error("upgrade %s recovery FAILED: %s (backup kept at %s)", self.st["attempt_id"],
                            self.st["recovery_error"], self.st.get("backup_dir"))
             self._to("FAILED", "manual recovery required; verified backup retained")
