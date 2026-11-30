@@ -21,19 +21,24 @@ function Get-Prop($Obj, [string]$Name, [object[]]$ArgList) { $Obj.GetType().Invo
 function Call($Obj, [string]$Name, [object[]]$ArgList) { $Obj.GetType().InvokeMember($Name, "InvokeMethod", $null, $Obj, $ArgList) }
 
 function Get-MsiRows([string]$Path, [string]$Sql) {
-  $db = Call $wi "OpenDatabase" @($Path, 0)
-  $view = Call $db "OpenView" @($Sql)
-  Call $view "Execute" $null | Out-Null
-  $rows = @()
-  while ($rec = Call $view "Fetch" $null) {
-    $rows += [string](Get-Prop $rec "StringData" @(1))
-    [System.Runtime.InteropServices.Marshal]::ReleaseComObject($rec) | Out-Null
+  $db = $null; $view = $null
+  try {
+    $db = Call $wi "OpenDatabase" @($Path, 0)
+    $view = Call $db "OpenView" @($Sql)
+    Call $view "Execute" $null | Out-Null
+    $rows = @()
+    while ($rec = Call $view "Fetch" $null) {
+      $rows += [string](Get-Prop $rec "StringData" @(1))
+      [System.Runtime.InteropServices.Marshal]::ReleaseComObject($rec) | Out-Null
+    }
+    Call $view "Close" $null | Out-Null
+    return ,$rows
+  } finally {
+    if ($view) { [System.Runtime.InteropServices.Marshal]::ReleaseComObject($view) | Out-Null }
+    if ($db) { [System.Runtime.InteropServices.Marshal]::ReleaseComObject($db) | Out-Null }
   }
-  Call $view "Close" $null | Out-Null
-  [System.Runtime.InteropServices.Marshal]::ReleaseComObject($view) | Out-Null
-  [System.Runtime.InteropServices.Marshal]::ReleaseComObject($db) | Out-Null
-  return ,$rows
 }
+function Join-Safe([string]$A, [string]$B) { try { return [System.IO.Path]::Combine($A, $B) } catch { return $null } }
 
 function Test-Candidate($Prev, [string]$Path) {
   $r = [ordered]@{ path = $Path; ok = $false; reason = "" }
@@ -79,9 +84,9 @@ if ($report.installed_products.Count -eq 1) {
   try {
     if ($PreviousMsi) { $cands = @($PreviousMsi) } else {
       # Path.Combine never touches the drive (a registered source on a missing D:/USB/DVD must not abort the report).
-      if ($prev.InstallSource -and $prev.PackageName) { $cands += [System.IO.Path]::Combine($prev.InstallSource, $prev.PackageName) }
+      if ($prev.InstallSource -and $prev.PackageName) { $cands += Join-Safe $prev.InstallSource $prev.PackageName }
       $last = ($prev.LastUsedSource -split ";")[-1]
-      if ($last -and $prev.PackageName) { $cands += [System.IO.Path]::Combine($last, $prev.PackageName) }
+      if ($last -and $prev.PackageName) { $cands += Join-Safe $last $prev.PackageName }
       $root = [System.IO.Path]::Combine($env:ProgramData, "Package Cache")
       if (Test-Path -LiteralPath $root) {
         $dirs = Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue | Sort-Object { -not $_.Name.EndsWith("-" + $prev.version) }, Name
@@ -89,7 +94,13 @@ if ($report.installed_products.Count -eq 1) {
           $cands += @(Get-ChildItem -LiteralPath $d.FullName -File -Filter "RoofSpanOffice-*.msi" -ErrorAction SilentlyContinue | Sort-Object Name | ForEach-Object FullName)
         }
       }
-      $cands = @($cands | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf -ErrorAction SilentlyContinue } | Select-Object -Unique)
+      $seen = @{}; $ordered = @()   # keep priority order; drop case-insensitive duplicates
+      foreach ($c in $cands) {
+        if ($c -and -not $seen.ContainsKey($c.ToLowerInvariant()) -and (Test-Path -LiteralPath $c -PathType Leaf -ErrorAction SilentlyContinue)) {
+          $seen[$c.ToLowerInvariant()] = $true; $ordered += $c
+        }
+      }
+      $cands = $ordered
     }
   } catch { $report.errors += "candidate search: $($_.Exception.Message)" }
   foreach ($c in $cands) {
@@ -103,5 +114,8 @@ elseif (-not $report.errors.Count) { $report.errors += "RoofSpan Office is not i
 $report.ready_for_upgrade = [bool]($report.installed_products.Count -eq 1 -and $report.previous_msi.selected)
 
 $json = $report | ConvertTo-Json -Depth 6
-if ($OutFile) { [System.IO.File]::WriteAllText($OutFile, $json) ; Write-Host "Report written to $OutFile" }
 $json
+if ($OutFile) {
+  try { [System.IO.File]::WriteAllText($OutFile, $json); Write-Host "Report written to $OutFile" }
+  catch { Write-Warning "Could not write ${OutFile}: $($_.Exception.Message)" }
+}

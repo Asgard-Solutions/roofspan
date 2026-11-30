@@ -108,7 +108,8 @@ def uninstall(ops, data_root: str, log) -> int:
 def _load_state(data_root: str) -> dict:
     try:
         with open(os.path.join(data_root, "upgrade", "state.json"), encoding="utf-8") as f:
-            return json.load(f)
+            st = json.load(f)
+        return st if isinstance(st, dict) else {}
     except (OSError, ValueError):
         return {}
 
@@ -144,6 +145,8 @@ def diagnose(data_root: str, previous_msi_override: str | None = None, ops=None)
     try:
         with open(path, encoding="utf-8") as f:
             st = json.load(f)
+        if not isinstance(st, dict):
+            raise ValueError("state.json is not an object")
         r["upgrade_state"] = {k: st.get(k) for k in ("attempt_id", "state", "target_version", "error",
                                                      "recovery_error", "updated_utc")}
     except FileNotFoundError:

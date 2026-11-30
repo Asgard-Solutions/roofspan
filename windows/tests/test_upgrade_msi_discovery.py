@@ -120,6 +120,10 @@ class FakeWinOps(WinOps):
 
 @pytest.fixture
 def field_machine(tmp_path, monkeypatch):
+    return make_field_machine(tmp_path, monkeypatch)
+
+
+def make_field_machine(tmp_path, monkeypatch):
     """The affected machine: Office 0.4.8 installed, its full MSI in Burn's cache plus older cached packages."""
     cache = tmp_path / "ProgramData" / "Package Cache"
     files = {}

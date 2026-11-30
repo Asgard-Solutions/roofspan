@@ -14,7 +14,12 @@ import build_identity  # noqa: E402
 import upgrade_entry  # noqa: E402
 from upgrade import previous_msi  # noqa: E402
 from upgrade.winops import WinOps  # noqa: E402
-from test_upgrade_msi_discovery import FakeDll, FakeWinOps, PRODUCT, _msi_tables, field_machine  # noqa: E402,F401
+from test_upgrade_msi_discovery import FakeDll, FakeWinOps, PRODUCT, _msi_tables, make_field_machine  # noqa: E402,F401
+
+@pytest.fixture
+def field_machine(tmp_path, monkeypatch):
+    return make_field_machine(tmp_path, monkeypatch)
+
 
 
 # Package Cache with an unreadable foreign folder must not abort discovery

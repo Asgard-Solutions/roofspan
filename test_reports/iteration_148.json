@@ -1,0 +1,36 @@
+{
+  "summary": "RETEST of the iteration_147 findings for the 0.4.8 -> 0.5.0 PREFLIGHT fix. Windows was SIMULATED on Linux: fake msi.dll and a C shim, no real Windows Installer or registry, pwsh 7.4 instead of PS 5.1. Every requested fix is verified. (1) package_cache_candidates: an unreadable root, an unreadable foreign folder or a folder that disappears mid-scan no longer stops discovery, and the InstallSource MSI is still selected. The iteration_147 review tests now pass 14/14 (test_unreadable_foreign_cache_folder_does_not_abort included). (2) Get-RoofSpanUpgradeDiagnostic.ps1 parses with 0 errors. I ran the extracted candidate block in pwsh against InstallSource 'Z:\\missing\\drive\\', an empty source, a path with invalid characters, a broken symlink in Package Cache and LastUsedSource 'D:\\gone\\'. No exception reached the top, and the cached 0.4.8 MSI was found each time. The stream check uses -cnotcontains and the Record/View/Database COM objects are released. (3) The spec's hiddenimports no longer include win32com, and no upgrade module imports it. (4) uninstall decision matrix, 22 new tests (21 pass; the 22nd is the non-dict state.json crash below). It removes Office only when this version COMPLETED here, or when a later other-version attempt ended ROLLED_BACK/COMPLETE and CoordinatedVersion == this version and the installed version == this version. It never removes in any of these cases: own attempt ROLLED_BACK/FAILED/PREFLIGHT/INSTALLING; later attempt FAILED or PREFLIGHT; registry different, None or raising; installed version different or None; discovery raising; state.json missing or corrupt. In the 0.5.0 -> 0.5.1 case (0.5.1 COMPLETE, CoordinatedVersion 0.5.1), 0.5.0's uninstall removes nothing and never queries Windows Installer. Regression: windows/tests 396 passed, 108 skipped. With PG 127.0.0.1:55432: test_upgrade_coordinator.py plus test_upgrade_msi_discovery.py 36/36 passed (9 coordinator). The literal 'C:\\ProgramData\\RoofSpan\\images' directory the regression creates was removed. update-signing-trust.json is unchanged. One minor defect found: a valid-JSON but non-object state.json (e.g. '[]') makes uninstall raise AttributeError. Nothing is removed, but the exe exits non-zero with a traceback.",
+  "backend_issues": {
+    "critical": [],
+    "minor": [
+      {"endpoint": "upgrade_entry._load_state / uninstall / diagnose", "issue": "state.json that is valid JSON but not an object (e.g. '[]' or '\"x\"') -> st.get raises AttributeError. uninstall crashes (nothing removed, but the exit is non-zero, so a genuine Burn uninstall or rollback reports failure). diagnose crashes too, because it only catches OSError/ValueError. Fix: return {} from _load_state when the result is not a dict; diagnose should do the same."},
+      {"endpoint": "Get-RoofSpanUpgradeDiagnostic.ps1", "issue": "Small robustness gaps. (a) On PS 5.1 (.NET Framework), Path.Combine throws ArgumentException for invalid path characters. That is caught, but the whole candidate list is lost, Package Cache included; combining each source in its own try would keep the rest. (b) If [IO.File]::WriteAllText(-OutFile) fails, the script throws before printing $json; print first or wrap the write in try. (c) Get-MsiRows has no finally, so if OpenView or Execute throws, $db/$view are not released. (d) Select-Object -Unique is case-sensitive, so the same path in different case can be checked twice (harmless)."},
+      {"endpoint": "uninstall (conservative miss)", "issue": "After 0.5.0 COMPLETE, a later failed repair or re-run of 0.5.0 itself (state ROLLED_BACK with target 0.5.0) means a later genuine 0.5.0 bundle uninstall leaves Office installed. This is safe by design but leaves an orphan. Document it, or accept it."}
+    ]
+  },
+  "frontend_issues": {"ui_bugs": [], "integration_issues": [], "design_issues": []},
+  "test_report_links": [
+    "/app/backend/tests/test_upgrade_uninstall_matrix_review.py",
+    "/app/backend/tests/test_upgrade_msi_discovery_review.py",
+    "/app/backend/tests/test_msiapi_ctypes_shim.py",
+    "/app/windows/tests/test_upgrade_msi_discovery.py"
+  ],
+  "action_items": [
+    "Optional/minor: in upgrade_entry._load_state (and diagnose), treat non-dict JSON as {} so a malformed state.json cannot crash uninstall (test_upgrade_uninstall_matrix_review.py::test_missing_or_corrupt_state_never_removes[[]]).",
+    "Optional: harden the PS diagnostic. Put a try around each Path.Combine source, print JSON before writing -OutFile, and add try/finally in Get-MsiRows.",
+    "Before release, test on real Windows: build, run 'roofspan-upgrade.exe diagnose' and the PS 5.1 script against a real 0.4.8 install, then run the transactional-upgrade CI job. msi.dll, winreg CoordinatedVersion and Burn related-bundle removal have only been simulated."
+  ],
+  "critical_code_review_comments": [
+    "uninstall: when the registry check raises, completed_earlier is False (verified). completed_here does not need the registry. installed_product failure -> 0 with nothing removed. Rewriting target_version to mine before the installed-version check is correct.",
+    "coordinator sets CoordinatedVersion before remove_recovery_task and _to('COMPLETE'). If anything after it failed, the registry would claim a version that was rolled back, and bundle.wxs would then DetectCondition the coordinator as present. remove_recovery_task ignores its return code and _to only writes state, so the risk is low. Setting the registry after the last step that can fail would be safer.",
+    "package_cache_candidates: sorting puts the version's own folder first, then os.path.isfile filters and dict.fromkeys de-duplicates. Correct.",
+    "There is no win32com import in upgrade/ or winbuild/upgrade_entry.py; it appears only in the msiapi docstring."
+  ],
+  "updated_files": ["/app/backend/tests/test_upgrade_uninstall_matrix_review.py"],
+  "success_rate": {"backend": "99% (58/59 review+targeted tests; 396/396 regression non-skipped; 36/36 PG)", "frontend": "N/A (skipped as requested)"},
+  "test_credentials": "Disposable PostgreSQL 127.0.0.1:55432 postgres / pw-test-super (used for the PG suite only)",
+  "seed_data_creation": "None. Temporary files only under pytest tmp_path and /tmp/ps148.",
+  "retest_needed": false,
+  "should_main_agent_self_test": true,
+  "context_for_next_testing_agent": "Review tests: /app/backend/tests/test_upgrade_msi_discovery_review.py, test_msiapi_ctypes_shim.py, test_upgrade_uninstall_matrix_review.py. Run with: cd /app/backend/tests && python -m pytest <files> -o addopts='' --rootdir=/tmp. The only expected failure is the non-dict state.json crash, until _load_state is hardened. pwsh is at /root/pwsh/pwsh. The windows/tests regression creates a literal 'C:\\ProgramData\\RoofSpan\\images' dir under /app/windows; delete it afterwards. Windows runtime is simulated only."
+}

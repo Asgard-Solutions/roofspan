@@ -10,7 +10,13 @@
   - An invalid `PREVIOUSMSI` override is never silently replaced.
 - **Burn rollback:** `uninstall` decides from `state.json` first. It removes Office only after this coordinator version reached COMPLETE; a PREFLIGHT failure, rollback or stale state removes nothing.
 - **Read-only diagnostic:** new `roofspan-upgrade.exe diagnose`, plus the standalone `installer/scripts/Get-RoofSpanUpgradeDiagnostic.ps1` (PowerShell 5.1, uses property access). Neither needs Python or the repository.
-- **Tests:** 24 new simulated tests (Linux, fake msi.dll replaying the field data). Windows suite 393 passed / 106 skipped. Real Windows upgrade NOT yet verified.
+- **Follow-ups from review:**
+  - An unreadable Package Cache folder no longer stops discovery.
+  - `uninstall` also honours the `CoordinatedVersion` registry value when a later attempt of another version rolled back, and treats a malformed `state.json` as nothing to remove.
+  - The PowerShell diagnostic always prints its JSON report.
+  - `win32com` was removed from the spec.
+- **Health check:** the coordinator now requires `RoofSpanUpdateBroker` to be registered after the new install; if it is missing, the upgrade rolls back.
+- **Tests (all on Linux; Windows behaviour simulated):** Windows suite 396 passed / 108 skipped. With a disposable PostgreSQL, the coordinator tests pass 9/9. Reviewer suites, including a C shim that loads the real ctypes signatures, pass 37/37. Testing agent: iterations 147 and 148. The upgrade has NOT yet been verified on a real Windows machine.
 
 ## 2026-11 — Windows update-signing configuration (Office 0.5.0, no version change)
 - New `windows/release/update_key.py`: the only place that resolves, validates, stages and re-checks the Ed25519 update public key. Precedence: `-UpdatePublicKey` > `ROOFSPAN_UPDATE_PUBLIC_KEY_PEM` > environment default. Production uses the approved key in `windows/release/update-signing-trust.json`; development uses a per-developer key in `%LOCALAPPDATA%\RoofSpan\update-signing-dev`. It rejects conflicts, private keys, placeholders, invalid PEM, non-Ed25519 keys and cross-environment keys.
