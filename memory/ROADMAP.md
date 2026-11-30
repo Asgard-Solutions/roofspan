@@ -49,7 +49,7 @@ Control Plane deployment prepared (CONTROL_PLANE_DEPLOYMENT_RC.md), NOT deployed
 
 Outstanding before production:
 - **RC-1 Physical Android + iOS acceptance** (owner) — memory/FIELD_FOLLOWUP_DEVICE_CHECKLIST.md (now incl. photos + upgrade). NOT yet performed.
-- **RC-2 Installed Windows Office build + fresh install + upgrade test** (owner). 105 Windows-only packaging tests skipped on Linux.
+- **RC-2 Installed Windows Office build (non-elevated, commit 484c072) + fresh install + upgrade + rollback + recovery + uninstall** (owner). 105 Windows-only packaging tests skipped on Linux.
 - **RC-8 Hosted Control Plane deployment** — awaiting owner approval; set SECRETS_ENCRYPTION_KEY on Railway first.
 - **RC-11 Review leads flagged by c7e2a9b4d1f3** on any install that ran the original migration (Audit log: lead.status_review_needed).
 - **RC-4 Expo SDK patch drift**: `expo install --check` lists 10 packages one patch behind. Not a blocker; not changed (freeze).
