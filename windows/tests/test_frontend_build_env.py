@@ -54,3 +54,16 @@ def test_version_is_release_candidate():
     eas = json.loads((ROOT.parent / "mobile" / "eas.json").read_text())
     assert eas["cli"]["appVersionSource"] == "remote"
     assert eas["build"]["preview"]["autoIncrement"] is True and eas["build"]["production"]["autoIncrement"] is True
+
+
+def test_elevated_upgrade_coordinator_build_info_is_probed_in_console():
+    # roofspan-upgrade.spec requests elevation; a plain `& exe --build-info` from a non-admin shell is relaunched
+    # through UAC in another window and returns no JSON ("did not return build-info JSON. The binary may be stale").
+    assert "uac_admin=True" in (ROOT / "winbuild" / "roofspan-upgrade.spec").read_text()
+    exes = (ROOT / "winbuild" / "build_exes.ps1").read_text()
+    probe = exes[exes.index("function Invoke-BuildInfoProbe"):exes.index("function Assert-ServiceBuildInfo")]
+    assert '$env:__COMPAT_LAYER = "RunAsInvoker"' in probe and "Remove-Item Env:__COMPAT_LAYER" in probe
+    assert "$probe = Invoke-BuildInfoProbe $ExePath" in exes
+    art = (ROOT / "installer" / "Test-InstallerArtifact.ps1").read_text()
+    i = art.index("$ucLine = @(& $ucRun --build-info)")
+    assert '$env:__COMPAT_LAYER = "RunAsInvoker"' in art[i - 200:i]
