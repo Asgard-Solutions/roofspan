@@ -147,6 +147,23 @@ foreach ($svcName in @("roofspan-backend", "roofspan-relay-connector", "roofspan
   if ($svcName -eq "roofspan-relay-connector") { $info = $bi }
 }
 
+# 5b) The packaged update verification public key must be exactly the key recorded at build time, and the
+#     MSI must not contain any private key.
+$pkgKey = Get-ChildItem $adminDir -Recurse -Filter "update_public_key.pem" | Select-Object -First 1
+Assert-That ($null -ne $pkgKey) "packaged config-templates\update_public_key.pem not found in the MSI"
+$pkgKeyHash = (Get-FileHash $pkgKey.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+Assert-That ($pkgKeyHash -eq $meta.update_public_key_sha256) "packaged update public key ($pkgKeyHash) is not the key the build recorded ($($meta.update_public_key_sha256))"
+# Releasability is decided from the packaged key itself against the committed approved-key file, not metadata.
+Import-Module (Join-Path $PSScriptRoot "ServicesBuild.psm1") -Force
+$pkgInspect = @(& (Get-BuildPython) (Join-Path $PSScriptRoot "..\release\update_key.py") inspect --public-key $pkgKey.FullName) | Select-Object -Last 1 | ConvertFrom-Json
+Assert-That ($pkgInspect.ok -eq $true) "packaged update public key is invalid: $($pkgInspect.message)"
+$trustDoc = Get-Content (Join-Path $PSScriptRoot "..\release\update-signing-trust.json") -Raw | ConvertFrom-Json
+$approvedFps = @($trustDoc.production, $trustDoc.next) | Where-Object { $_ -and $_.status -eq "provisioned" } | ForEach-Object { $_.public_key_sha256 }
+$pkgKeyApproved = $approvedFps -contains $pkgInspect.public_key_sha256
+$privateHits = @(Get-ChildItem $adminDir -Recurse -File | Where-Object { $_.Length -lt 2MB } |
+  Where-Object { [System.IO.File]::ReadAllText($_.FullName) -match '-----BEGIN [A-Z ]*PRIVATE KEY-----' })
+Assert-That ($privateHits.Count -eq 0) "the MSI contains private key material: $($privateHits.FullName -join ', ')"
+
 # 6) Release eligibility (reported, not a verification failure).
 $setupSig = Get-AuthenticodeSignature -FilePath $setup
 $msiSig = Get-AuthenticodeSignature -FilePath $msi
@@ -154,6 +171,7 @@ $reasons = @($meta.not_releasable_reasons)
 if ($setupSig.Status -ne 'Valid') { $reasons += "bundle signature: $($setupSig.Status)" }
 if ($msiSig.Status -ne 'Valid') { $reasons += "MSI signature: $($msiSig.Status)" }
 if ($meta.update_public_key_placeholder) { $reasons += "update public key placeholder" }
+if (-not $pkgKeyApproved -or -not $meta.update_public_key -or $meta.update_public_key.environment -ne "production") { $reasons += "update public key is not the approved production key" }
 $reasons = @($reasons | Where-Object { $_ } | Select-Object -Unique)
 
 $result = [ordered]@{
@@ -169,6 +187,9 @@ $result = [ordered]@{
   msi = [ordered]@{ name = $msiName; sha256 = $msiSha; signature_status = [string]$msiSig.Status }
   prerequisites = $prereqs
   service_build_identity = $serviceIdentity
+  update_public_key = [ordered]@{ packaged_file_sha256 = $pkgKeyHash; approved_production = [bool]$pkgKeyApproved;
+                                  packaged_public_key_sha256 = $pkgInspect.public_key_sha256; environment = $meta.update_public_key.environment;
+                                  public_key_sha256 = $meta.update_public_key.public_key_sha256 }
   releasable = ($reasons.Count -eq 0)
   not_releasable_reasons = $reasons
 }

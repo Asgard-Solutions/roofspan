@@ -149,7 +149,7 @@ passwords, JWTs, installation private key, or Mobile credentials).
 ## Installer build path (now complete in committed code; native execution HUMAN REQUIRED)
 Producing the installer on Windows is `stage.ps1` → `build.ps1`:
 ```
-installer\stage.ps1 -StageDir ..\..\_stage -UpdatePublicKey <update_public_key.pem>
+installer\stage.ps1 -StageDir ..\..\_stage    # update key: BUILD.md "Windows update signing"
 installer\build.ps1 -StageDir ..\..\_stage -PostgresInstaller <edb-postgresql-x64.exe> `
                     -WebView2StandaloneInstaller <MicrosoftEdgeWebView2RuntimeInstallerX64.exe> `
                     [-SignCertThumbprint <t>] [-UpdateSigningPrivateKey <priv.pem>]

@@ -1,6 +1,9 @@
 # Assembles the RoofSpan Office install staging tree consumed by installer\RoofSpan.wxs.
 # HUMAN REQUIRED: run on Windows (PyInstaller + Node/yarn + .NET SDK).
 #   .\stage.ps1 -StageDir ..\..\_stage
+#   Update verification public key: resolved by windows\release\update_key.py (precedence -UpdatePublicKey,
+#   ROOFSPAN_UPDATE_PUBLIC_KEY_PEM, then the environment default). Environment = -UpdateKeyEnvironment, else
+#   ROOFSPAN_UPDATE_KEY_ENVIRONMENT, else Production. See windows\BUILD.md.
 #
 # Produces:
 #   _stage\services\...             (four PyInstaller ONEDIR Windows services + services-build-manifest.json)
@@ -12,6 +15,7 @@ param(
   [Parameter(Mandatory=$true)][string]$StageDir,
   [string]$FrontendDir = "..\..\frontend",
   [string]$UpdatePublicKey = "",
+  [ValidateSet("", "Production", "Development")][string]$UpdateKeyEnvironment = "",
   [switch]$TestFaultInjection
 )
 $ErrorActionPreference = "Stop"
@@ -25,7 +29,9 @@ $script:stageVersion = (Get-Content (Join-Path $PSScriptRoot "..\VERSION") -Raw)
 function Write-StageStatus([string]$State, [string]$ErrorText = "") {
   if (-not $script:stageStatusPath) { return }
   [ordered]@{ state = $State; step = $script:stageStep; git_sha = "$($script:stageSha)".Trim(); version = $script:stageVersion;
-              fault_injection = [bool]$TestFaultInjection; error = $ErrorText; updated = (Get-Date).ToString("o") } |
+              fault_injection = [bool]$TestFaultInjection; update_key_environment = $script:updateKey.environment;
+              update_public_key_sha256 = $script:updateKey.public_key_sha256; update_key_file_sha256 = $script:updateKey.file_sha256;
+              error = $ErrorText; updated = (Get-Date).ToString("o") } |
     ConvertTo-Json | Set-Content -LiteralPath $script:stageStatusPath -Encoding UTF8
 }
 trap { Write-StageStatus "failed" $_.Exception.Message; break }
@@ -36,6 +42,10 @@ function Resolve-AbsPath([string]$p) {
 }
 
 $stageRoot = Resolve-AbsPath $StageDir
+Import-Module (Join-Path $PSScriptRoot "ServicesBuild.psm1") -Force
+# Fail fast (before the long build) if the update verification key is missing, invalid or conflicting.
+$script:updateKey = Invoke-UpdateKeyTool -Command resolve -Environment $UpdateKeyEnvironment -PublicKey $UpdatePublicKey
+Write-Host "==> Update verification key: $($script:updateKey.environment) key $($script:updateKey.public_key_sha256) (from $($script:updateKey.source))"
 $feDirResolved = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot $FrontendDir))
 $shellProject = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot "..\shell\RoofSpanOfficeShell.csproj"))
 
@@ -143,10 +153,10 @@ if (-not (Test-Path $roofspanIco)) { throw "Failed to generate RoofSpan.ico for 
 # 5) Config templates + update PUBLIC key.
 $script:stageStep = "config templates"
 Copy-Item (Join-Path $PSScriptRoot "..\winbuild\config\*") $config -Recurse -Force
-if ($UpdatePublicKey) {
-  Copy-Item $UpdatePublicKey (Join-Path $config "update_public_key.pem") -Force
-} else {
-  Write-Warning "No -UpdatePublicKey supplied; update verification key must be staged before release."
+$script:stageStep = "update verification key"
+$script:updateKey = Invoke-UpdateKeyTool -Command stage -ConfigDir $config -Environment $UpdateKeyEnvironment -PublicKey $UpdatePublicKey
+if ($script:updateKey.environment -ne "production") {
+  Write-Host "==> DEVELOPMENT update key staged: this installer is for development/testing and is never releasable."
 }
 
 Set-Content -Path (Join-Path $runtime "README.txt") -Value "RoofSpan Office runtime assets (application icon and backup tools)."
@@ -176,6 +186,10 @@ $script:stageStep = "upgrade coordinator verification"
 Import-Module (Join-Path $PSScriptRoot "ServicesBuild.psm1") -Force
 $null = Assert-StagedUpgradeCoordinator -UpgradeDir $upgradeDir -ExpectedSha "$($script:stageSha)".Trim() `
           -ExpectedVersion $script:stageVersion -AllowFaultInjection ([bool]$TestFaultInjection)
+
+$script:stageStep = "update verification key check"
+$keyCheck = Invoke-UpdateKeyTool -Command check-staged -ConfigDir $config -Environment $UpdateKeyEnvironment -PublicKey $UpdatePublicKey
+if ($keyCheck.exit_code -ne 0) { throw "Staged update key check failed: $($keyCheck.message)" }
 
 $script:stageStep = "done"
 Write-StageStatus "complete"

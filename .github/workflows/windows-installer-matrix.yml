@@ -100,10 +100,17 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $pub = Join-Path $env:RUNNER_TEMP "update_public_key.pem"
-          if ($env:UPDATE_PUBLIC_KEY_PEM) { Set-Content -Encoding ASCII -NoNewline -Path $pub -Value $env:UPDATE_PUBLIC_KEY_PEM }
-          else {
-            "-----BEGIN PUBLIC KEY-----`nPLACEHOLDER_CI_ONLY`n-----END PUBLIC KEY-----" | Set-Content -Encoding ASCII $pub
-            Write-Warning "NOT RELEASABLE: vars.ROOFSPAN_UPDATE_PUBLIC_KEY_PEM is not configured"
+          if ($env:UPDATE_PUBLIC_KEY_PEM) {
+            Set-Content -Encoding ASCII -NoNewline -Path $pub -Value $env:UPDATE_PUBLIC_KEY_PEM
+            "ROOFSPAN_UPDATE_KEY_ENVIRONMENT=Production" | Out-File -Append $env:GITHUB_ENV
+          } else {
+            $dev = Join-Path $env:RUNNER_TEMP "dev-update-key"
+            python windows/release/update_key.py new-dev-key --dir $dev
+            if ($LASTEXITCODE -ne 0) { throw "could not create the CI development update key" }
+            Copy-Item (Join-Path $dev "update_public_key.pem") $pub -Force
+            "ROOFSPAN_UPDATE_KEY_ENVIRONMENT=Development" | Out-File -Append $env:GITHUB_ENV
+            "ROOFSPAN_DEV_UPDATE_SIGNING_DIR=$dev" | Out-File -Append $env:GITHUB_ENV
+            Write-Warning "NOT RELEASABLE: vars.ROOFSPAN_UPDATE_PUBLIC_KEY_PEM is not configured; using an ephemeral development update key"
           }
           "UPDATE_PUB_PATH=$pub" | Out-File -Append $env:GITHUB_ENV
           if ($env:SIGNING_PFX_BASE64) {

@@ -4,7 +4,7 @@
 # Standalone x64 installer, and (for release) an Authenticode certificate + the offline update-signing
 # private key. Do NOT commit certificates or private keys.
 #
-#   .\stage.ps1  -StageDir ..\..\_stage -UpdatePublicKey <pub.pem>
+#   .\stage.ps1  -StageDir ..\..\_stage   (update key: see windows\BUILD.md "Update verification key")
 #   .\build.ps1  -StageDir ..\..\_stage -PostgresInstaller C:\prereq\postgresql-16-windows-x64.exe `
 #                -WebView2StandaloneInstaller C:\prereq\MicrosoftEdgeWebView2RuntimeInstallerX64.exe `
 #                [-Version <windows\VERSION>] [-SignCertThumbprint <thumb>] [-UpdateSigningPrivateKey <priv.pem>]
@@ -17,6 +17,7 @@ param(
   [string]$UpdateSigningPrivateKey = "",
   [string]$OutDir = ".\dist",
   [string]$UpdatePublicKey = "",
+  [ValidateSet("", "Production", "Development")][string]$UpdateKeyEnvironment = "",
   [switch]$NoAutoStage,
   # CI transactional-upgrade tests only (stage.ps1 -TestFaultInjection). Never for production; refused when signing.
   [switch]$AllowTestFaultInjection
@@ -110,9 +111,22 @@ function Get-StageStatus {
   if (-not (Test-Path $f)) { return $null }
   try { return (Get-Content $f -Raw | ConvertFrom-Json) } catch { return $null }
 }
+Import-Module (Join-Path $PSScriptRoot "ServicesBuild.psm1") -Force
+# The staged update verification key must be exactly the key this build resolves (same environment, same bytes).
+$stageConfig = Join-Path $StageDir "config-templates"
+function Test-StagedUpdateKey($Status) {
+  $c = Invoke-UpdateKeyTool -Command check-staged -ConfigDir $stageConfig -Environment $UpdateKeyEnvironment -PublicKey $UpdatePublicKey
+  $ok = ($c.exit_code -eq 0) -and $Status -and ($Status.update_public_key_sha256 -eq $c.public_key_sha256) -and ($Status.update_key_environment -eq $c.environment)
+  return @{ ok = $ok; check = $c }
+}
 $stageStatus = Get-StageStatus
-if (-not ($stageStatus -and $stageStatus.state -eq "complete" -and $stageStatus.git_sha -eq $gitSha -and $stageStatus.version -eq $Version)) {
-  if ($stageStatus -and $stageStatus.state -ne "complete") {
+$keyState = Test-StagedUpdateKey $stageStatus
+Write-Host "==> Update verification key: $($keyState.check.environment) key $($keyState.check.public_key_sha256) (from $($keyState.check.source))"
+if (-not ($stageStatus -and $stageStatus.state -eq "complete" -and $stageStatus.git_sha -eq $gitSha -and $stageStatus.version -eq $Version -and $keyState.ok)) {
+  if ($stageStatus -and $stageStatus.state -eq "complete" -and $stageStatus.git_sha -eq $gitSha -and -not $keyState.ok) {
+    $why = if ($keyState.check.exit_code -ne 0) { $keyState.check.message } else { "stage was built with $($stageStatus.update_key_environment) key $($stageStatus.update_public_key_sha256)" }
+    Write-Host "==> The staged update verification key is not the selected key: $why"
+  } elseif ($stageStatus -and $stageStatus.state -ne "complete") {
     Write-Host "==> The last stage.ps1 run did not finish (state '$($stageStatus.state)', step '$($stageStatus.step)'): $($stageStatus.error)"
   } elseif ($stageStatus) {
     Write-Host "==> Staged tree is from source $($stageStatus.git_sha) / $($stageStatus.version); this source is $gitSha / $Version."
@@ -123,6 +137,7 @@ if (-not ($stageStatus -and $stageStatus.state -eq "complete" -and $stageStatus.
   Write-Host "==> Running stage.ps1 for this source now (pass -NoAutoStage to skip)."
   $stageArgs = @{ StageDir = $StageDir }
   if ($UpdatePublicKey) { $stageArgs["UpdatePublicKey"] = $UpdatePublicKey }
+  if ($UpdateKeyEnvironment) { $stageArgs["UpdateKeyEnvironment"] = $UpdateKeyEnvironment }
   if ($AllowTestFaultInjection) { $stageArgs["TestFaultInjection"] = $true }
   try { & (Join-Path $PSScriptRoot "stage.ps1") @stageArgs }
   catch {
@@ -134,7 +149,10 @@ if (-not ($stageStatus -and $stageStatus.state -eq "complete" -and $stageStatus.
   if (-not ($stageStatus -and $stageStatus.state -eq "complete" -and $stageStatus.git_sha -eq $gitSha)) {
     throw "stage.ps1 did not complete for source $gitSha (state '$($stageStatus.state)', step '$($stageStatus.step)')."
   }
+  $keyState = Test-StagedUpdateKey $stageStatus
+  if (-not $keyState.ok) { throw "The re-staged update verification key does not match the selected key: $($keyState.check.message)" }
 }
+$updateKeyInfo = $keyState.check
 
 $relayExe = Join-Path $StageDir "services\roofspan-relay-connector\roofspan-relay-connector.exe"
 $required = @(
@@ -160,7 +178,6 @@ node (Join-Path $PSScriptRoot "build-office-frontend.js") --check (Join-Path $St
 if ($LASTEXITCODE -ne 0) { throw "Staged Office frontend rejected: it points at a non-local server." }
 # Every staged service executable must carry the immutable build identity of THIS source + version.
 # WiX must package exactly the executables build_exes.ps1 produced for THIS source + version.
-Import-Module (Join-Path $PSScriptRoot "ServicesBuild.psm1") -Force
 $requiredServices = Get-RoofSpanRequiredServices
 $servicesManifest = Assert-ServicesBuildManifest -ServicesDir (Join-Path $StageDir "services") -Version $Version -GitSha $gitSha
 # A fault-injection stage (stage.ps1 -TestFaultInjection) may only be packaged with -AllowTestFaultInjection.
@@ -212,6 +229,11 @@ function Invoke-Sign([string]$Path, [string]$What) {
 if ($SignCertThumbprint) { $script:SignTool = Resolve-SignTool }
 
 # 1) MSI (payload harvested from $StageDir, including the native application shell).
+# Re-check the staged update key immediately before WiX harvests config-templates (no stale/modified key).
+$lastKeyCheck = Test-StagedUpdateKey $stageStatus
+if (-not $lastKeyCheck.ok -or $lastKeyCheck.check.file_sha256 -ne $updateKeyInfo.file_sha256) {
+  throw "Staged update verification key changed or was modified before packaging: $($lastKeyCheck.check.message) Re-run stage.ps1."
+}
 wix build .\RoofSpan.wxs -arch x64 -d "Version=$Version" -d "StageDir=$StageDir" `
   -ext WixToolset.Util.wixext -ext WixToolset.Firewall.wixext -o $msi
 if ($LASTEXITCODE -ne 0) { throw "MSI compile failed (wix exit $LASTEXITCODE)." }
@@ -250,8 +272,10 @@ if ($SignCertThumbprint) {
 
 # 4) Signed UPDATE manifest.
 if ($UpdateSigningPrivateKey) {
-  python ..\release\make_manifest.py --version $Version --installer $setup `
-    --min-supported $Version --signing-key $UpdateSigningPrivateKey --out (Join-Path $stagingOut "latest.json")
+  & (Get-BuildPython) (Join-Path $repoRoot "windows\release\make_manifest.py") --version $Version --installer $setup `
+    --min-supported $Version --signing-key $UpdateSigningPrivateKey `
+    --public-key (Join-Path $stageConfig "update_public_key.pem") --environment $updateKeyInfo.environment `
+    --out (Join-Path $stagingOut "latest.json")
   if ($LASTEXITCODE -ne 0) { throw "Update manifest generation failed (exit $LASTEXITCODE)." }
 }
 
@@ -281,14 +305,11 @@ function Get-FileFacts([string]$Path) {
     signer = if ($sig.SignerCertificate) { $sig.SignerCertificate.Subject } else { $null }
   }
 }
-$updateKey = Join-Path $StageDir "config-templates\update_public_key.pem"
-$updateKeyText = if (Test-Path $updateKey) { Get-Content $updateKey -Raw } else { "" }
-$updateKeyPlaceholder = (-not $updateKeyText) -or ($updateKeyText -match 'PLACEHOLDER') -or ($updateKeyText -notmatch 'BEGIN PUBLIC KEY')
 $artifacts = @($finalSetup, $stableSetup, $finalMsi) | ForEach-Object { Get-FileFacts $_ }
 $reasons = @()
 if (-not $SignCertThumbprint) { $reasons += "unsigned" }
 foreach ($a in $artifacts) { if ($a.signature_status -ne 'Valid') { $reasons += "signature not valid: $($a.name)" } }
-if ($updateKeyPlaceholder) { $reasons += "update public key missing or placeholder" }
+if ($updateKeyInfo.environment -ne "production" -or -not $updateKeyInfo.production_approved) { $reasons += "development update verification key (not the approved production key)" }
 $metadata = [ordered]@{
   schema = "roofspan-installer-build-v1"
   product = "RoofSpan Office"
@@ -304,8 +325,13 @@ $metadata = [ordered]@{
   upgrade_coordinator_build = [ordered]@{ git_sha = $upgradeProvenance.git_sha; version = $upgradeProvenance.version;
                                           fault_injection = [bool]$upgradeProvenance.fault_injection }
   service_executables = $servicesManifest.executables
-  update_public_key_sha256 = if (Test-Path $updateKey) { (Get-FileHash $updateKey -Algorithm SHA256).Hash.ToLowerInvariant() } else { $null }
-  update_public_key_placeholder = [bool]$updateKeyPlaceholder
+  update_public_key_sha256 = $updateKeyInfo.file_sha256
+  update_public_key_placeholder = $false
+  update_public_key = [ordered]@{ environment = $updateKeyInfo.environment; source = $updateKeyInfo.source;
+                                  key_id = $updateKeyInfo.key_id; public_key_sha256 = $updateKeyInfo.public_key_sha256;
+                                  file_sha256 = $updateKeyInfo.file_sha256; production_approved = [bool]$updateKeyInfo.production_approved;
+                                  next_public_key_sha256 = $updateKeyInfo.next_public_key_sha256 }
+  update_manifest_signed = [bool]$UpdateSigningPrivateKey
   signed = [bool]$SignCertThumbprint
   signing_thumbprint = if ($SignCertThumbprint) { $SignCertThumbprint } else { $null }
   releasable = ($reasons.Count -eq 0)
@@ -331,5 +357,6 @@ Write-Host "    Git SHA    : $gitSha"
 Write-Host "    Artifact   : RoofSpanSetup-$Version.exe"
 Write-Host "    Size       : $($setupItem.Length) bytes ($setupMB MB)"
 Write-Host "    SHA-256    : $setupHash"
+Write-Host "    Update key : $($updateKeyInfo.environment) $($updateKeyInfo.public_key_sha256)"
 Write-Host "    Releasable : $($metadata.releasable) $(if ($reasons) { '(' + ($reasons -join '; ') + ')' })"
 Write-Host "HUMAN REQUIRED: upload artifacts to the approved private S3 behind CloudFront."

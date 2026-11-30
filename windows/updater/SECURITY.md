@@ -72,6 +72,11 @@ checked by `assert_fixed_argv` in the broker logic and again immediately before 
 - `update_policy.json`: `publisher_subject`, `publisher_thumbprints` (SHA-1, upper hex), `channel`,
   `allowed_hosts`. To rotate a certificate, ship a client release that ADDS the new thumbprint before any
   package is signed with it. Remove the old thumbprint one release later.
+- Update verification key provenance: the approved production public key is pinned in
+  `windows/release/update-signing-trust.json`; `release/update_key.py` validates (Ed25519 PEM, not private,
+  not a placeholder, approved for the environment), stages and re-checks it, and `build.ps1` refuses to call a
+  build releasable unless the packaged key is the approved production key. Status: no production key has been
+  provisioned yet (administrator action, windows/BUILD.md).
 - Manifest key rotation: `update_public_key.pem` is the active key and `update_public_key.next.pem` is optional.
   A manifest is accepted if either key verifies it. Rotation = ship the next key, start signing with it, then
   promote it and drop the old key in a later release. Both keys are shipped by the MSI only.

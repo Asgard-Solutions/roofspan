@@ -62,11 +62,14 @@ cd D:\AsgardSolutions\RoofSpan\windows\installer
 Remove-Item ..\..\_stage -Recurse -Force -ErrorAction SilentlyContinue
 Remove-Item .\dist -Recurse -Force -ErrorAction SilentlyContinue
 
-# 4) Stage (services, upgrade coordinator, frontend, shell, icon, config)
+# 4) Stage (services, upgrade coordinator, frontend, shell, icon, config, update verification key).
+#    The update key comes from the one-time configuration in "Windows update signing" below
+#    (development machine: ROOFSPAN_UPDATE_KEY_ENVIRONMENT=Development + your development key).
 .\stage.ps1 -StageDir ..\..\_stage
 
 # 5) Confirm staging completed for THIS commit
-Get-Content ..\..\_stage\stage-status.json -Raw | ConvertFrom-Json   # state=complete, git_sha=HEAD, version=$Version
+Get-Content ..\..\_stage\stage-status.json -Raw | ConvertFrom-Json   # state=complete, git_sha=HEAD, version=$Version,
+                                                                    # update_key_environment, update_public_key_sha256
 Get-Content ..\..\_stage\upgrade\roofspan-upgrade.build.json -Raw | ConvertFrom-Json
 & ..\..\_stage\upgrade\roofspan-upgrade.exe --build-info; "exit=$LASTEXITCODE"   # JSON, exit=0, no UAC prompt
 
@@ -78,10 +81,156 @@ Get-Content ..\..\_stage\upgrade\roofspan-upgrade.build.json -Raw | ConvertFrom-
   -PostgresInstaller "D:\AsgardSolutions\Prerequisites\PostgreSQL\postgresql-16.14-2-windows-x64.exe" `
   -WebView2StandaloneInstaller "D:\AsgardSolutions\Prerequisites\WebView2\MicrosoftEdgeWebView2RuntimeInstallerX64.exe"
 ```
-`build.ps1` rejects a `-Version` that does not equal `windows\VERSION`. Production builds add
-`-UpdatePublicKey <pub.pem>` to stage.ps1 and `-SignCertThumbprint <thumbprint>` to build.ps1.
+`build.ps1` rejects a `-Version` that does not equal `windows\VERSION`. Production builds use the approved
+production update key and Authenticode signing; see "Windows update signing" below.
 `-AllowTestFaultInjection` exists only for the CI transactional-upgrade job (stage.ps1 `-TestFaultInjection`)
 and is refused together with signing.
+
+## Windows update signing (update verification key)
+
+Four separate trust boundaries, never shared:
+| Key | Where it lives | Who uses it |
+|---|---|---|
+| Update-signing **private** key (Ed25519, `roofspan-windows-update-v1`) | Offline, passphrase-encrypted, on the release-signing medium only | `make_manifest.py` on the release-signing machine |
+| Update verification **public** key | `windows\release\update-signing-trust.json` (committed, public) → installer `config-templates\update_public_key.pem` | Update service + broker on customer machines |
+| Authenticode code-signing certificate | Certificate store / token on the signing machine; CI secret | `signtool` in `build.ps1` |
+| Control Plane entitlement keys, installation identity keys, Field pairing credentials | Railway Control Plane / each installation / each device | Licensing and pairing only, never updates |
+
+### How the build picks the key (every stage.ps1 / build.ps1 run)
+`windows\release\update_key.py` decides, and `stage.ps1` and `build.ps1` both call it.
+- **Environment:** `-UpdateKeyEnvironment`, otherwise `ROOFSPAN_UPDATE_KEY_ENVIRONMENT`, otherwise **Production**.
+- **Key sources:** in order: `-UpdatePublicKey <file>`, `ROOFSPAN_UPDATE_PUBLIC_KEY_PEM` (PEM text, used by CI), then the environment default:
+  - **Production:** the approved key in `windows\release\update-signing-trust.json`. That file is in the repo, so builds work offline with no Vercel/Railway access.
+  - **Development:** your development key at `%LOCALAPPDATA%\RoofSpan\update-signing-dev\update_public_key.pem`.
+- **Every source that is set must be valid and the same key.** Different keys stop the build with `KEY_CONFLICT` and list each source's fingerprint.
+- **Rejected:** a missing or empty file, invalid PEM, non-Ed25519 keys, private keys, placeholders, an unapproved production key (`PRODUCTION_KEY_NOT_PROVISIONED`), and the production key in a development build.
+- **stage.ps1** checks the key before the long build starts. It writes the canonical PEM and records the environment and fingerprint in `stage-status.json`.
+- **build.ps1** re-resolves the key and compares the staged file byte-for-byte (SHA-256). It checks again right before WiX packages `config-templates`. If the key changed, build.ps1 re-stages, or with `-NoAutoStage` it stops. It records the key provenance in `build-metadata.json` (`update_public_key`).
+- **Releasable** requires the approved production key. A development key is always marked `releasable: false`.
+
+### One time per Windows development machine (development/test builds)
+```powershell
+cd D:\AsgardSolutions\RoofSpan
+.\.venv\Scripts\python.exe windows\release\update_key.py new-dev-key        # creates your development keypair once
+[Environment]::SetEnvironmentVariable("ROOFSPAN_UPDATE_KEY_ENVIRONMENT", "Development", "User")
+# open a NEW PowerShell window so the variable is visible
+```
+The development private key stays in your profile (`DEVELOPMENT-ONLY-update-signing-private.pem`) and is never
+staged or packaged. Running `new-dev-key` again reuses the existing key.
+
+### Development build (every build, non-elevated PowerShell)
+```powershell
+cd D:\AsgardSolutions\RoofSpan
+git pull --ff-only
+cd D:\AsgardSolutions\RoofSpan\windows\installer
+$Version = (Get-Content ..\VERSION -Raw).Trim()
+Remove-Item ..\..\_stage, .\dist -Recurse -Force -ErrorAction SilentlyContinue
+.\stage.ps1 -StageDir ..\..\_stage
+.\build.ps1 -Version $Version -StageDir ..\..\_stage `
+  -PostgresInstaller "D:\AsgardSolutions\Prerequisites\PostgreSQL\postgresql-16.14-2-windows-x64.exe" `
+  -WebView2StandaloneInstaller "D:\AsgardSolutions\Prerequisites\WebView2\MicrosoftEdgeWebView2RuntimeInstallerX64.exe"
+(Get-Content .\dist\build-metadata.json -Raw | ConvertFrom-Json).update_public_key   # environment = development
+```
+Output shows `==> Update verification key: development key <fingerprint>` and no missing-key warning.
+`Releasable: False (unsigned; development update verification key ...)` is expected.
+
+### One-time production key provisioning (authorized administrator, offline machine)
+This is not done in Emergent or CI, and never on a customer machine. Do it once.
+```powershell
+# On an offline Windows machine with the RoofSpan repo + venv; E: = encrypted (BitLocker To Go) release medium
+cd D:\AsgardSolutions\RoofSpan
+.\.venv\Scripts\python.exe windows\release\update_key.py provision-production --out-dir E:\roofspan-update-signing
+# prompts twice for a passphrase (16+ characters); refuses a non-empty folder; prints public_key_sha256
+```
+1. **Back up the private key.** Copy `E:\roofspan-update-signing\roofspan-update-signing-production.private.pem` (passphrase-encrypted) to two more encrypted media stored in separate physical locations.
+2. **Store the passphrase separately.** Keep it in the company password manager under a separate custodian.
+3. **Protect the private key.** Never put it in the repo, email, chat, Vercel, Railway, GitHub, `.env` or logs.
+4. **Approve the public key.** Run on the normal development machine, then commit:
+```powershell
+cd D:\AsgardSolutions\RoofSpan
+Copy-Item E:\roofspan-update-signing\roofspan-update-signing-production.public.pem $env:TEMP\
+.\.venv\Scripts\python.exe windows\release\update_key.py approve --public-key $env:TEMP\roofspan-update-signing-production.public.pem `
+  --slot production --key-id roofspan-update-2026-01 --approved-by "<administrator name>"
+git add windows\release\update-signing-trust.json; git commit -m "Approve production Windows update verification key"; git push
+```
+5. **Configure CI (optional).** In GitHub, set **Settings → Variables → Actions → `ROOFSPAN_UPDATE_PUBLIC_KEY_PEM`** to the same public PEM. This is public, not a secret.
+
+`approve` never replaces an approved key; replacement only happens through rotation (below).
+
+### Production build (every release, on the build machine, non-elevated)
+```powershell
+cd D:\AsgardSolutions\RoofSpan
+git pull --ff-only; git status; git rev-parse HEAD
+cd D:\AsgardSolutions\RoofSpan\windows\installer
+$Version = (Get-Content ..\VERSION -Raw).Trim()
+Remove-Item ..\..\_stage, .\dist -Recurse -Force -ErrorAction SilentlyContinue
+.\stage.ps1 -StageDir ..\..\_stage -UpdateKeyEnvironment Production
+# Insert the release medium (E:) only now. The passphrase is prompted (or ROOFSPAN_UPDATE_SIGNING_KEY_PASSPHRASE).
+.\build.ps1 -Version $Version -StageDir ..\..\_stage -UpdateKeyEnvironment Production `
+  -PostgresInstaller "D:\AsgardSolutions\Prerequisites\PostgreSQL\postgresql-16.14-2-windows-x64.exe" `
+  -WebView2StandaloneInstaller "D:\AsgardSolutions\Prerequisites\WebView2\MicrosoftEdgeWebView2RuntimeInstallerX64.exe" `
+  -SignCertThumbprint "<Authenticode certificate thumbprint>" `
+  -UpdateSigningPrivateKey E:\roofspan-update-signing\roofspan-update-signing-production.private.pem
+# Remove the release medium.
+.\Test-InstallerArtifact.ps1 -DistDir .\dist -ExpectedVersion $Version -ExpectedGitSha (git -C ..\.. rev-parse HEAD)
+(Get-Content .\dist\build-metadata.json -Raw | ConvertFrom-Json) | Select-Object releasable, not_releasable_reasons, update_public_key
+```
+`-UpdateKeyEnvironment Production` overrides a development machine's `ROOFSPAN_UPDATE_KEY_ENVIRONMENT`.
+The order is fixed by build.ps1:
+1. Build and sign the MSI.
+2. Build the bundle, then sign the Burn engine and the bundle with Authenticode, and check each signature is `Valid`.
+3. Compute the final installer SHA-256.
+4. Run `make_manifest.py`. It checks that the signing key is the approved production (or next) key and matches the staged public key. It then signs `latest.json` with Ed25519 and re-verifies it against the staged public key before writing.
+
+`Test-InstallerArtifact.ps1` then extracts the MSI and checks:
+- the packaged `update_public_key.pem` is the recorded key;
+- no private key is present;
+- `releasable` requires valid signatures plus the approved production key.
+
+Before releases, the administrator must also set `publisher_subject` and `publisher_thumbprints` in `windows\winbuild\config\update_policy.json` to the Authenticode certificate. Until then, installations only check for updates; they never download or install (see `updater\SECURITY.md`). Automatic install stays off (`auto_install_enabled: false`) until the Windows end-to-end update test passes.
+
+### Release artifacts and distribution (every release)
+Upload by hand with authorized AWS credentials to the existing private S3 bucket behind `downloads.roofspan.io` (CloudFront):
+| File | Destination |
+|---|---|
+| `dist\RoofSpanSetup-<ver>.exe` | `/releases/` |
+| `dist\RoofSpanSetup.exe` | `/latest/` |
+| `dist\latest.json` (signed) | `/update/windows/latest.json` |
+
+Never upload a build whose `build-metadata.json` says `releasable: false`. Development manifests are signed with development keys, so customer installations reject them, and they must still never go to `/update/windows/`.
+
+**Vercel and Railway.** Neither platform needs any change, and neither ever holds a signing key.
+- **Vercel** serves the static marketing site (`roofspan-website`). It only links to `downloads.roofspan.io` through the public URL variables `NEXT_PUBLIC_WINDOWS_INSTALLER_URL`, `NEXT_PUBLIC_WINDOWS_RELEASES_BASE_URL`, `NEXT_PUBLIC_WINDOWS_UPDATE_MANIFEST_URL` and `NEXT_PUBLIC_WINDOWS_INSTALLER_AVAILABLE` (all public URLs/flags).
+- **Railway** runs the Control Plane (licensing, pairing, recovery). It does not serve or sign update manifests.
+
+### Customer-side verification (automatic, on every installation)
+The update service and the broker independently check, in this order:
+1. The Ed25519 signature of `latest.json`, against `C:\Program Files\RoofSpan Office\config-templates\update_public_key.pem` (or `update_public_key.next.pem`). This happens before any field is read.
+2. Channel, expiry and the version rules: newer only, minimum supported version, and the failed-version list.
+3. The download host and path allow-list.
+4. The installer's SHA-256.
+5. The Authenticode signature, timestamp, subject, thumbprint pin and revocation.
+
+Unsigned, wrongly signed or modified manifests and modified installers are rejected. The key files are MSI-owned under Program Files (Users read-only):
+- **Upgrades** replace them with the new release's keys.
+- **Transactional rollback** restores the previous MSI, and so the previous keys.
+- **Reinstall** writes the release's keys again.
+
+### Key rotation (planned) and recovery
+- **Rotation:**
+  1. Provision a new keypair with `provision-production` into a new empty folder.
+  2. `approve --slot next`, then release normally. That installer ships both `update_public_key.pem` and `update_public_key.next.pem`.
+  3. Once every supported installation runs that release, sign with the next key, then run `update_key.py promote-next`, commit, and release.
+  4. Retire the old key's media.
+- **Lost passphrase or media:** restore from a backup copy. If every copy is lost, existing installations cannot verify new manifests. Customers must then install the next release manually (a signed installer downloaded from `downloads.roofspan.io`), which carries the new key.
+- **Suspected compromise:** stop publishing, remove `latest.json` from `/update/windows/`, provision a new key, and ship it through a manual reinstall as above. Treat installers signed after the compromise as untrusted.
+
+### Once vs every release
+| Once | Every release |
+|---|---|
+| `new-dev-key` + `ROOFSPAN_UPDATE_KEY_ENVIRONMENT=Development` on each development machine | `git pull`, `stage.ps1`, `build.ps1` |
+| Production `provision-production`, backups, `approve`, commit, optional CI variable | Production build with `-UpdateKeyEnvironment Production`, signing certificate and release medium |
+| Authenticode subject + thumbprint in `update_policy.json` | `Test-InstallerArtifact.ps1`, check `releasable`, manual S3 upload |
 
 ## Verify artifacts
 ```powershell
@@ -254,7 +403,9 @@ connector and must not be accepted as a current customer build.
 - **Signing (in CI, before the install test):** configure these in the repository settings:
   - `secrets.ROOFSPAN_WINDOWS_SIGNING_PFX_BASE64`: the code-signing certificate as a base64-encoded .pfx;
   - `secrets.ROOFSPAN_WINDOWS_SIGNING_PFX_PASSWORD`: the .pfx password;
-  - `vars.ROOFSPAN_UPDATE_PUBLIC_KEY_PEM`: the real Ed25519 update PUBLIC key PEM (public; a variable is fine).
+  - `vars.ROOFSPAN_UPDATE_PUBLIC_KEY_PEM`: the approved Ed25519 update PUBLIC key PEM (public; a variable is
+    fine). It must equal the key approved in `windows/release/update-signing-trust.json`, otherwise the build
+    stops with `KEY_CONFLICT`. Without it, CI uses an ephemeral development key and the artifact is not releasable.
 
   `build.ps1` signs the MSI, then the Burn engine (detach/sign/reattach), then the bundle. Without
   these, CI still builds and tests, but the artifact is marked `releasable: false` and promotion refuses it.
