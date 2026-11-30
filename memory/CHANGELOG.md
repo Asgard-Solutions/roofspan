@@ -1,5 +1,30 @@
 # RoofSpan Changelog
 
+## 2026-11-30 — P0 0.4.8 → 0.5.0: "service RoofSpanBackend did not stop" (no version change)
+- **Root cause (coordinator, not the 0.4.8 backend):**
+  - `RoofSpanRelayConnector` declares `<ServiceDependency Id="RoofSpanBackend"/>`, the same in 0.4.8 and 0.5.0.
+  - The coordinator stopped `RoofSpanBackend` first, so the SCM refused with `ERROR_DEPENDENT_SERVICES_RUNNING` (1051).
+  - `sc.exe stop`'s exit code was ignored, the backend never got a stop request, and 120 s of polling ended in the generic error.
+  - The backend service host code is identical in 0.4.8 and 0.5.0.
+- **New `windows/upgrade/svcctl.py`:**
+  - Uses the SCM API through pywin32: OpenService, QueryServiceStatusEx, ControlService, StartService, EnumDependentServices, QueryServiceConfig(2) and ChangeServiceConfig2.
+  - Distinguishes: not installed, already stopped, accepted, rejected (5/1052/1061), dependents running (1051), request timeout (1053), not active (1062), stopping, restarted unexpectedly (process ID changed), query failure and timeout.
+  - Bounded waits with checkpoint, wait hint and process ID transitions.
+  - Narrow handling of a process that lingers after STOPPED: same process ID and the service's own executable only.
+- **`winops`:** `STOP_ORDER` is UpdateService → RelayConnector → Backend, and the start order is the reverse. `service_status` raises on query failure; `None` now means only "does not exist". Added `describe_service` and suspend/restore of failure actions.
+- **Coordinator:** every control is recorded in `state.json` `service_control`. Restart-on-failure is suspended during the upgrade and restored afterwards (a new MSI's configuration is left alone). A stop failure aborts before any change and brings the previous services back.
+- **0.5.0 backend:** uvicorn `timeout_graceful_shutdown=10`; the service host reports STOP_PENDING with a 45 s wait hint.
+- **`diagnose`:** adds a services section, `previous_msi_ready`, `service_configuration_ok` and a readiness note.
+- **Review follow-ups (iteration 149):**
+  - A process that cannot be opened counts as still running; only error 87 counts as exited.
+  - kernel32 functions have typed ctypes signatures, and one handle is used for both the image check and termination.
+  - A failed start is detected immediately.
+  - The stop time budget starts when the stop control is sent.
+  - `diagnose` flags disabled services, missing executables and query errors, and no longer labels a broker it could not query as "not installed".
+  - Recovery restarts only the services that were running before the upgrade.
+  - The failure-action reset period is clamped to a signed 32-bit value.
+- **Tests (Linux; Windows simulated):** Windows suite 437 passed / 114 skipped. Coordinator tests pass 15/15 against real PostgreSQL. Backend review suites pass 47/47. NOT verified on Windows.
+
 ## 2026-11 — P0 0.4.8 → 0.5.0 transactional upgrade: Windows Installer discovery (no version change)
 - **Root cause (confirmed by field COM diagnostic + coordinator PREFLIGHT HRESULT -2147352573):** `winops.installed_product()` called `installer.RelatedProducts(UPGRADE_CODE)` and `installer.ProductInfo(code, prop)` through pywin32 late-bound `Dispatch("WindowsInstaller.Installer")`. Those members are parameterized properties, and they were invoked as methods, which returns `DISP_E_MEMBERNOTFOUND`. `Record.StringData` in `msi_properties()` had the same flaw.
 - **Fix:** new `windows/upgrade/msiapi.py` uses the native msi.dll API through ctypes, with two-pass buffers and handles always closed. It raises `MsiError` naming the function, the operation and the return code. `winops` no longer uses COM; the change covers product discovery, MSI database/record reads and rollback product discovery.

@@ -3039,3 +3039,8 @@ reminders = Office Home + Field My Day lists only (no email/push).
 - Native msi.dll discovery (upgrade/msiapi.py), previous MSI validation (upgrade/previous_msi.py), safe Burn rollback uninstall,
   read-only `roofspan-upgrade.exe diagnose` + installer/scripts/Get-RoofSpanUpgradeDiagnostic.ps1, broker health check.
 - Tests: Linux simulated only (iterations 147/148). Real Windows upgrade outstanding (RC-14).
+
+## 2026-11-30 — P0 "service RoofSpanBackend did not stop"
+- Root cause: coordinator stopped Backend before its dependent RelayConnector (SCM 1051), sc.exe result ignored.
+- Fix: upgrade/svcctl.py (SCM API), dependents-first STOP_ORDER, recorded service_control, failure-action suspend/restore,
+  bounded waits, narrow lingering-process handling, diagnose service readiness. Linux simulated only; Windows outstanding.

@@ -371,6 +371,13 @@ start time. This fixture is not a release artifact; consult the CI result for th
   `run`. Office is removed only when `state.json` says this coordinator version reached `COMPLETE` and
   exactly that version is installed. After a PREFLIGHT failure, a rolled-back attempt or a stale state from an
   older coordinator, nothing is removed, and Windows Installer is not even queried.
+- **Service control (Service Control Manager API, no `sc.exe`):**
+  - **Stop order:** UpdateService, then RelayConnector, then Backend. RelayConnector depends on Backend, and Windows refuses to stop Backend while it runs (error 1051). That refusal, ignored by the old `sc.exe stop`, was the 0.4.8 to 0.5.0 failure "service RoofSpanBackend did not stop".
+  - **Start order:** Backend, then RelayConnector, then UpdateService. PostgreSQL keeps running for the backup. The update broker (on demand) is not stopped, and it can be absent on 0.4.x.
+  - **Each control is checked.** The stop or start request's Windows result is evaluated, the wait is bounded (stop 120 s, start 180 s), and the state, checkpoint, wait hint and process ID are recorded. Each record goes into `state.json` → `service_control`. A failed status query is never treated as "stopped".
+  - **No automatic restarts mid-upgrade.** Restart-on-failure is turned off while the upgrade runs and restored afterwards; the newly installed MSI configuration is not overwritten. A service that comes back with a new process ID is reported as restarted unexpectedly.
+  - **Lingering process:** if a service process stays in memory after reporting STOPPED, it is ended only when all of these hold: it is the same process ID, the image is the service's own registered executable, and the service has already reported STOPPED. PostgreSQL is never touched, and the backup is taken after this point.
+  - **If any stop fails:** the MSI is not installed, migrations do not run, the previous services are started again and checked, and the state is `ROLLED_BACK`, with the native error kept.
 - **Read-only diagnostic (customer machines; no Python, Git, repository or D: drive):**
   ```powershell
   # Option 1: the compiled coordinator (from _stage\upgrade\ or C:\ProgramData\RoofSpan\upgrade\bin\)
@@ -380,7 +387,12 @@ start time. This fixture is not a release artifact; consult the CI result for th
   powershell -NoProfile -ExecutionPolicy Bypass -File .\Get-RoofSpanUpgradeDiagnostic.ps1 -OutFile "$env:USERPROFILE\Desktop\roofspan-diag.json"
   ```
   Both only read Windows Installer registration and open MSI files read-only, and both report the installed
-  product, every candidate with its accept/reject reason, and the selected previous MSI. The coordinator also
+  product, every candidate with its accept/reject reason, and the selected previous MSI. The coordinator's
+  `diagnose` also reports each service's state, process ID, start type, account, dependencies, running
+  dependents and recovery actions, plus the stop/start order. It never sends a control.
+  - `previous_msi_ready`: the previous MSI was found and is valid.
+  - `service_configuration_ok`: the required services are present and queryable.
+  - `ready_for_upgrade`: both of the above. It cannot prove that a future shutdown will succeed. The coordinator also
   adds the last upgrade state when it is readable (Administrator).
 - **Fault injection:** exists only in CI test builds (`stage.ps1 -TestFaultInjection`); release
   artifacts must report `fault_injection: false`.

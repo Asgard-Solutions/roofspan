@@ -114,6 +114,25 @@ def _load_state(data_root: str) -> dict:
         return {}
 
 
+def _service_problem(d: dict) -> str | None:
+    if d.get("error"):
+        return d["error"]
+    if not d.get("installed"):
+        return "not installed"
+    for key in ("status", "config", "active_dependents"):
+        if isinstance(d.get(key), dict) and "error" in d[key]:
+            return f"{key} query failed: {d[key]['error']}"
+    cfg = d.get("config") or {}
+    if cfg.get("start_type") == "disabled":
+        return "is disabled (an upgrade could not restart it)"
+    if os.name == "nt" and cfg.get("binary_path"):
+        from upgrade.svcctl import _exe_of
+        exe = _exe_of(cfg["binary_path"])
+        if exe and not os.path.isfile(exe):
+            return f"registered executable is missing: {exe}"
+    return None
+
+
 def diagnose(data_root: str, previous_msi_override: str | None = None, ops=None) -> dict:
     """READ-ONLY: what an upgrade would discover. Writes nothing, needs no elevation, Python or repository."""
     from upgrade import previous_msi
@@ -166,12 +185,14 @@ def diagnose(data_root: str, previous_msi_override: str | None = None, ops=None)
     by = {d["service"]: d for d in r["services"]}
     svc_ok = True
     for name in (PG_SERVICE,) + tuple(SERVICES):
-        d = by[name]
-        if d.get("error") or not d.get("installed") or "error" in (d.get("status") or {}):
+        problem = _service_problem(by[name])
+        if problem:
             svc_ok = False
-            r["errors"].append(f"service {name}: " + (d.get("error") or ("not installed" if not d.get("installed")
-                                                                          else d["status"]["error"])))
-    if not by[BROKER_SERVICE].get("installed"):
+            r["errors"].append(f"service {name}: {problem}")
+    broker = by[BROKER_SERVICE]
+    if broker.get("error") or "error" in (broker.get("status") or {}):
+        r["notes"] = [f"{BROKER_SERVICE} could not be queried: {broker.get('error') or broker['status']['error']}"]
+    elif not broker.get("installed"):
         r["notes"] = [f"{BROKER_SERVICE} is not installed (expected before 0.5.0); the upgrade installs it"]
     r["service_configuration_ok"] = svc_ok
     r["ready_for_upgrade"] = r["previous_msi_ready"] and svc_ok

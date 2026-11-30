@@ -120,10 +120,12 @@ class Coordinator:
             rec = (self.ops.stop_service if op == "stop" else self.ops.start_service)(name) or {"service": name, "requested": op}
         except Exception as e:
             rec = {**(getattr(e, "record", None) or {"service": name, "requested": op}), "error": str(e)[:600]}
+            self._note_before(op, name, rec)
             self.st.setdefault("service_control", []).append(rec)
             self.store.save(self.st, f"{op} {name} failed")
             self.log.error("service %s %s failed: %s | transitions=%s", op, name, e, rec.get("transitions"))
             raise
+        self._note_before(op, name, rec)
         self.st.setdefault("service_control", []).append(rec)
         self.log.info("service %s %s: %s (initial %s, %ss)", op, name, rec.get("outcome"), rec.get("initial"), rec.get("elapsed_s"))
         return rec
@@ -145,8 +147,20 @@ class Coordinator:
         for name in STOP_ORDER:
             self._svc("stop", name)
 
-    def _start_app_services(self) -> None:
+    def _note_before(self, op: str, name: str, rec: dict) -> None:
+        """First observed pre-upgrade state of each application service (only from this attempt's stops)."""
+        if op == "stop" and self.st.get("state") in ("BACKING_UP", "PREFLIGHT"):
+            before = "not_installed" if rec.get("outcome") == "not_installed" else rec.get("initial")
+            self.st.setdefault("services_before", {}).setdefault(name, before)
+
+    def _start_app_services(self, only_previously_running: bool = False) -> None:
+        """New version: start all. Restoring the previous version: start what was running before the
+        upgrade (a service the owner had stopped is left stopped; unknown -> start)."""
+        before = self.st.get("services_before") or {}
         for name in SERVICES:
+            if only_previously_running and before.get(name) in ("stopped", "not_installed"):
+                self.log.info("service %s was %s before the upgrade; leaving it so", name, before[name])
+                continue
             self._svc("start", name)
 
     def _restore_failure_actions(self) -> None:
@@ -437,7 +451,7 @@ class Coordinator:
         self.st["error"] = str(err)[:2000]
         self.log.error("upgrade %s stopped before any change: %s", self.st.get("attempt_id"), self.st["error"])
         try:
-            self._start_app_services()
+            self._start_app_services(only_previously_running=True)
             prev = self.st.get("previous", {})
             self._health(prev.get("version", "") if prev.get("build_sha") != "unknown" else "", new=False)
             self.ops.remove_recovery_task()
@@ -483,7 +497,7 @@ class Coordinator:
                 rc = self.ops.msiexec(["/i", prev["msi"]], os.path.join(self.st["backup_dir"], "reinstall-previous.log"))
                 if rc not in (0, 3010):
                     raise UpgradeError(f"could not reinstall the previous version (msiexec exit {rc})")
-            self._start_app_services()
+            self._start_app_services(only_previously_running=True)
             # Builds before the immutable build identity may report a stale config version; only compare
             # the reported version when the previous build exposed --build-info.
             self._health(prev["version"] if prev.get("build_sha") != "unknown" else "", new=False)

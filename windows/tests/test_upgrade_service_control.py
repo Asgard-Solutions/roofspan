@@ -107,12 +107,12 @@ class FakeScm:
             self.clock.sleep(seconds)
         return not alive
 
-    def process_image(self, pid):
-        return self.images.get(pid)
-
-    def process_terminate(self, pid):
-        self.terminated.append(pid)
-        self.processes[pid] = False
+    def terminate_if_image(self, pid, expected):
+        image = self.images.get(pid)
+        if image and S._same_path(image, expected):
+            self.terminated.append(pid)
+            self.processes[pid] = False
+        return image
 
 
 def office(clock, **over):
@@ -352,3 +352,19 @@ def test_new_backend_bounds_its_own_graceful_shutdown():
 def test_no_sc_exe_left_in_service_control():
     src = (WINDOWS / "upgrade" / "winops.py").read_text()
     assert '"sc.exe"' not in src
+
+
+def test_start_that_fails_before_start_pending_is_seen_fails_fast():
+    clock = Clock()
+    scm, ctl = office(clock, RoofSpanBackend={"state": S.STOPPED, "pid": 0, "start_script": [S.STOPPED], "w32": 1064})
+    with pytest.raises(S.ServiceControlError) as e:
+        ctl.start("RoofSpanBackend")
+    assert clock.t < 5 and "stopped during start" in str(e.value)
+
+
+def test_stop_budget_starts_when_the_control_is_sent():
+    clock = Clock()
+    scm, ctl = office(clock, RoofSpanUpdateService={"state": S.START_PENDING, "start_script": [S.START_PENDING] * 100 + [S.RUNNING],
+                                                    "script": [S.STOP_PENDING] * 50 + [S.STOPPED]})
+    r = ctl.stop("RoofSpanUpdateService", timeout=120)
+    assert r["outcome"] == "stopped" and clock.t > 120

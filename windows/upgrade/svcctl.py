@@ -129,47 +129,56 @@ class PyWin32Scm:
 
     def set_failure_actions(self, h, fa: dict) -> None:
         self._call(self.ws.ChangeServiceConfig2, h, self.ws.SERVICE_CONFIG_FAILURE_ACTIONS,
-                   {"ResetPeriod": fa["ResetPeriod"], "RebootMsg": fa.get("RebootMsg"), "Command": fa.get("Command"),
+                   {"ResetPeriod": min(int(fa["ResetPeriod"] or 0), 0x7FFFFFFF), "RebootMsg": fa.get("RebootMsg"), "Command": fa.get("Command"),
                     "Actions": tuple(tuple(a) for a in fa["Actions"])})
 
     # -- the service's process (kernel32 via ctypes; no extra pywin32 modules) --
     def _k32(self):
         import ctypes
-        return ctypes.WinDLL("kernel32", use_last_error=True)
+        from ctypes import wintypes
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.OpenProcess.argtypes, k.OpenProcess.restype = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD], wintypes.HANDLE
+        k.WaitForSingleObject.argtypes, k.WaitForSingleObject.restype = [wintypes.HANDLE, wintypes.DWORD], wintypes.DWORD
+        k.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+        k.QueryFullProcessImageNameW.restype = wintypes.BOOL
+        k.TerminateProcess.argtypes, k.TerminateProcess.restype = [wintypes.HANDLE, wintypes.UINT], wintypes.BOOL
+        k.CloseHandle.argtypes, k.CloseHandle.restype = [wintypes.HANDLE], wintypes.BOOL
+        return k
 
     def process_wait(self, pid: int, seconds: float) -> bool:
-        """True when the process has exited (or no longer exists)."""
+        """True only when the process has exited / no longer exists (OpenProcess error 87). Any other failure
+        to open it (e.g. access denied) counts as STILL RUNNING, so it can never be assumed gone."""
+        import ctypes
         k = self._k32()
         h = k.OpenProcess(0x00100000 | 0x1000, False, pid)  # SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION
         if not h:
-            return True
+            return ctypes.get_last_error() == 87
         try:
             return k.WaitForSingleObject(h, int(seconds * 1000)) == 0
         finally:
             k.CloseHandle(h)
 
-    def process_image(self, pid: int) -> str | None:
+    def terminate_if_image(self, pid: int, expected_exe: str) -> str | None:
+        """One handle for check AND terminate (no pid-reuse window). Returns the image seen; terminates only
+        when it equals expected_exe."""
         import ctypes
         from ctypes import wintypes
         k = self._k32()
-        h = k.OpenProcess(0x1000, False, pid)
+        h = k.OpenProcess(0x0001 | 0x00100000 | 0x1000, False, pid)  # TERMINATE | SYNCHRONIZE | QUERY_LIMITED
         if not h:
             return None
         try:
             buf, n = ctypes.create_unicode_buffer(1024), wintypes.DWORD(1024)
-            return buf.value if k.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(n)) else None
+            image = buf.value if k.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(n)) else None
+            if image and _same_path(image, expected_exe):
+                k.TerminateProcess(h, 1)
+            return image
         finally:
             k.CloseHandle(h)
 
-    def process_terminate(self, pid: int) -> None:
-        k = self._k32()
-        h = k.OpenProcess(0x0001 | 0x00100000, False, pid)  # PROCESS_TERMINATE | SYNCHRONIZE
-        if not h:
-            return
-        try:
-            k.TerminateProcess(h, 1)
-        finally:
-            k.CloseHandle(h)
+
+def _same_path(a: str, b: str) -> bool:
+    return bool(a and b) and os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
 
 
 class Win32Failure(Exception):
@@ -252,6 +261,7 @@ class ServiceController:
                 if rec["dependents"]:
                     raise ServiceControlError(name, "stop", ERROR_DEPENDENT_SERVICES_RUNNING,
                                               f"stop {', '.join(rec['dependents'])} first", rec)
+                deadline = self.clock() + timeout   # the stop budget starts when the control is sent
                 try:
                     self.scm.control_stop(h)
                     rec["control_result"] = "accepted"
@@ -291,12 +301,11 @@ class ServiceController:
         the database is transactional and the backup is taken after this point."""
         if not pid or self.scm.process_wait(pid, seconds):
             return
-        image = self.scm.process_image(pid)
+        image = self.scm.terminate_if_image(pid, expected_exe) if expected_exe else None
         rec["lingering_process"] = {"pid": pid, "image": image}
-        if not expected_exe or not image or os.path.normcase(os.path.abspath(image)) != os.path.normcase(os.path.abspath(expected_exe)):
+        if not _same_path(image, expected_exe):
             raise ServiceControlError(name, "stop", None, f"service reported STOPPED but process {pid} is still running "
                                       f"after {seconds:.0f}s and is not verifiably this service's executable", rec)
-        self.scm.process_terminate(pid)
         if not self.scm.process_wait(pid, 10):
             raise ServiceControlError(name, "stop", None, f"lingering service process {pid} could not be ended", rec)
         rec["outcome_detail"] = "stopped (lingering process ended after STOPPED)"
@@ -328,14 +337,16 @@ class ServiceController:
                     rec["control_result"] = f"error {e.code}"
                     if e.code != ERROR_SERVICE_ALREADY_RUNNING:
                         raise ServiceControlError(name, "start request", e.code, record=rec) from None
-            seen_pending = False
+            seen_pending, polls = False, 0
             while True:
                 s = self._query(name, h, rec)
                 self._note(rec, s, t0)
+                polls += 1
                 if s["state"] == RUNNING:
                     break
                 seen_pending = seen_pending or s["state"] == START_PENDING
-                if s["state"] == STOPPED and seen_pending:
+                quick_fail = s["win32_exit_code"] or s["service_exit_code"] or polls >= 5
+                if s["state"] == STOPPED and (seen_pending or quick_fail):
                     raise ServiceControlError(name, "start", s["win32_exit_code"] or None,
                                               f"the service stopped during start (service exit code "
                                               f"{s['service_exit_code']}); see its service log", rec)
