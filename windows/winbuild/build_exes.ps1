@@ -119,18 +119,6 @@ $env:ROOFSPAN_BUILD_INFO_HOOK = $buildInfoHook
 Write-Host "==> Embedding source Git SHA: $gitSha"
 Write-Host "==> Embedding release version: $releaseVersion"
 
-# roofspan-upgrade.exe is built with uac_admin (requireAdministrator). From a non-elevated shell PowerShell
-# would relaunch it through a UAC prompt in a separate window, so its --build-info output is never captured.
-# RunAsInvoker runs the probe in this console without elevation (--build-info needs no admin rights).
-function Invoke-BuildInfoProbe([string]$ExePath) {
-  $prevCompat = $env:__COMPAT_LAYER
-  $env:__COMPAT_LAYER = "RunAsInvoker"
-  $global:LASTEXITCODE = -1
-  try { $output = @(& $ExePath --build-info); $code = $LASTEXITCODE }
-  finally { if ($null -eq $prevCompat) { Remove-Item Env:__COMPAT_LAYER -ErrorAction SilentlyContinue } else { $env:__COMPAT_LAYER = $prevCompat } }
-  return @{ Output = $output; ExitCode = $code }
-}
-
 function Assert-ServiceBuildInfo {
   param(
     [Parameter(Mandatory=$true)][string]$ExePath,
@@ -138,9 +126,10 @@ function Assert-ServiceBuildInfo {
     [Parameter(Mandatory=$true)][string]$ExpectedSha,
     [Parameter(Mandatory=$true)][string]$ExpectedVersion
   )
-  $probe = Invoke-BuildInfoProbe $ExePath
+  $probe = Invoke-BuildInfoProbe $ExePath   # ServicesBuild.psm1: captures output even for elevation-requesting exes
   $output = $probe.Output
   $exitCode = $probe.ExitCode
+  if ($probe.StdErr) { Write-Host "    ($Service --build-info stderr: $($probe.StdErr.Trim()))" }
   if ($exitCode -ne 0) { throw "$Service --build-info failed for '$ExePath' (exit $exitCode). The binary may be stale." }
   $jsonLine = $output | Where-Object { $_ -match '^\s*\{' } | Select-Object -Last 1
   if (-not $jsonLine) { throw "$Service '$ExePath' did not return build-info JSON. The binary may be stale." }

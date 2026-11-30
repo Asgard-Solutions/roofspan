@@ -15,7 +15,9 @@ param(
   [Parameter(Mandatory=$true)][string]$WebView2StandaloneInstaller,
   [string]$SignCertThumbprint = "",
   [string]$UpdateSigningPrivateKey = "",
-  [string]$OutDir = ".\dist"
+  [string]$OutDir = ".\dist",
+  [string]$UpdatePublicKey = "",
+  [switch]$NoAutoStage
 )
 $ErrorActionPreference = "Stop"
 
@@ -95,6 +97,38 @@ foreach ($ext in $RequiredWixExtensions) {
     if ($LASTEXITCODE -ne 0) { throw "Failed to restore required WiX extension '$wanted'. Aborting build." }
   } else {
     Write-Host "==> WiX extension present: $wanted"
+  }
+}
+
+# Staging must have COMPLETED for exactly this source + version (stage.ps1 writes stage-status.json).
+# Otherwise report why and run stage.ps1 now, so a failed/old stage can't surface only as "missing file".
+function Get-StageStatus {
+  $f = Join-Path $StageDir "stage-status.json"
+  if (-not (Test-Path $f)) { return $null }
+  try { return (Get-Content $f -Raw | ConvertFrom-Json) } catch { return $null }
+}
+$stageStatus = Get-StageStatus
+if (-not ($stageStatus -and $stageStatus.state -eq "complete" -and $stageStatus.git_sha -eq $gitSha -and $stageStatus.version -eq $Version)) {
+  if ($stageStatus -and $stageStatus.state -ne "complete") {
+    Write-Host "==> The last stage.ps1 run did not finish (state '$($stageStatus.state)', step '$($stageStatus.step)'): $($stageStatus.error)"
+  } elseif ($stageStatus) {
+    Write-Host "==> Staged tree is from source $($stageStatus.git_sha) / $($stageStatus.version); this source is $gitSha / $Version."
+  } else {
+    Write-Host "==> No completed stage at $StageDir."
+  }
+  if ($NoAutoStage) { throw "Staging is not complete for this source. Run .\stage.ps1 -StageDir `"$StageDir`", fix the error it reports, then run build.ps1 again." }
+  Write-Host "==> Running stage.ps1 for this source now (pass -NoAutoStage to skip)."
+  $stageArgs = @{ StageDir = $StageDir }
+  if ($UpdatePublicKey) { $stageArgs["UpdatePublicKey"] = $UpdatePublicKey }
+  try { & (Join-Path $PSScriptRoot "stage.ps1") @stageArgs }
+  catch {
+    $s = Get-StageStatus
+    $where = if ($s) { " at step '$($s.step)'" } else { "" }
+    throw "stage.ps1 failed$where`: $($_.Exception.Message)"
+  }
+  $stageStatus = Get-StageStatus
+  if (-not ($stageStatus -and $stageStatus.state -eq "complete" -and $stageStatus.git_sha -eq $gitSha)) {
+    throw "stage.ps1 did not complete for source $gitSha (state '$($stageStatus.state)', step '$($stageStatus.step)')."
   }
 }
 
