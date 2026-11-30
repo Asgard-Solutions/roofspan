@@ -1,0 +1,45 @@
+{
+  "summary": "Review of the P0 fix for 0.4.8 -> 0.5.0 PREFLIGHT DISP_E_MEMBERNOTFOUND (Windows-only code; all Windows-runtime checks SIMULATED on Linux aarch64, no msi.dll/COM). Regression: windows/tests 393 passed, 108 skipped (no PG env). test_upgrade_coordinator.py + test_upgrade_msi_discovery.py with real disposable PostgreSQL 127.0.0.1:55432: 33/33 passed, incl. missing-RoofSpanUpdateBroker -> ROLLED_BACK and broker 'registered' on success. New independent tests: (a) compiled C shim exporting msi.dll's signatures, loaded through the REAL msiapi._load() argtypes/restype via ctypes -> related_products with a 39-char buffer, product_info two-pass ERROR_MORE_DATA (599-char value), unknown property -> None, 1605 -> MsiError(function/code), query passes NULL persist and closes every handle (also on failure): 3/3 pass. (b) review tests 10/11 pass: main(['uninstall']) with ROLLED_BACK/FAILED/PREFLIGHT/stale COMPLETE 0.4.8/missing/corrupt state.json -> 0, no Windows Installer query, no msiexec; main(['diagnose']) writes nothing, exit 1 not-installed / exit 0 field case selecting 0.4.8; lower-case GUIDs accepted; no InstallSource -> version cache folder first. FAILED: one unreadable Package Cache sub-folder aborts the whole discovery. PowerShell diagnostic parses with 0 errors (pwsh 7.4.6 on Linux; PS 5.1 not available) but Join-Path throws DriveNotFoundException for a missing drive (verified in pwsh) outside any try. ctypes review: types correct for Windows x64 (MSIHANDLE=c_ulong 32-bit, DWORD, LPWSTR + create_unicode_buffer, c_void_p None = MSIDBOPEN_READONLY, byref to POINTER(DWORD/H)); fake DLL matches documented pcch semantics. No win32com use remains in upgrade/ or upgrade_entry.py. update-signing-trust.json unchanged.",
+  "backend_issues": {
+    "critical": [],
+    "minor": [
+      {"endpoint": "windows/upgrade/winops.py package_cache_candidates", "issue": "MEDIUM: os.listdir() on every folder under C:\\ProgramData\\Package Cache has no error handling. If one folder (another vendor's) cannot be read (PermissionError) or vanishes (FileNotFoundError race), the whole function raises and the valid InstallSource+PackageName candidate (0.4.8) found first is lost. PREFLIGHT then fails with a raw OSError text, and diagnose reports 'previous MSI discovery: [Errno 13]...'. Reproduced with test_unreadable_foreign_cache_folder_does_not_abort. Most likely to happen in non-elevated diagnose. Fix: wrap each listdir/isdir in try/except OSError and skip that folder."},
+      {"endpoint": "windows/installer/scripts/Get-RoofSpanUpgradeDiagnostic.ps1", "issue": "MEDIUM: $ErrorActionPreference='Stop' plus calls outside try: (1) Join-Path $prev.InstallSource / $last throws DriveNotFoundException when the registered source is on a drive that no longer exists (e.g. D:, USB, DVD; verified in pwsh 7.4.6), and (2) Get-ChildItem on an unreadable Package Cache folder throws. Either one ends the script with no JSON report, on exactly the customer machines it is meant for. Fix: use [System.IO.Path]::Combine, Get-ChildItem -ErrorAction SilentlyContinue, and wrap candidate building in try/catch that adds to errors."},
+      {"endpoint": "Get-RoofSpanUpgradeDiagnostic.ps1 vs previous_msi.py", "issue": "LOW: small rule differences. The PS stream check (-notcontains) ignores case where Python's 'in' does not. PS does not release Record COM objects. The script is called 'read-only' but -OutFile writes a file (it only does so when asked; worth documenting)."},
+      {"endpoint": "windows/winbuild/roofspan-upgrade.spec", "issue": "LOW: 'win32com.client' is still in the PYWIN32 hiddenimports. Nothing in the coordinator uses it any more; remove it so COM cannot be brought back by accident."},
+      {"endpoint": "windows/winbuild/upgrade_entry.py uninstall", "issue": "LOW (fails safe): removal requires the newest state.json to be COMPLETE for this coordinator's version. If a later upgrade attempt fails and rolls back (state ROLLED_BACK, target 0.5.1) and the user then uninstalls the 0.5.0 bundle, the coordinator removes nothing. Office installed by the coordinator could then stay behind, unless Burn's MsiPackage removes it. It never removes a working install, which is the required safety property. Consider also recording 'last_completed_version' for the real-uninstall path."}
+    ]
+  },
+  "frontend_issues": {"ui_bugs": [], "integration_issues": [], "design_issues": []},
+  "test_report_links": [
+    "/app/backend/tests/test_msiapi_ctypes_shim.py",
+    "/app/backend/tests/msi_shim/fakemsi.c",
+    "/app/backend/tests/test_upgrade_msi_discovery_review.py",
+    "/app/windows/tests/test_upgrade_msi_discovery.py",
+    "/app/windows/tests/test_upgrade_coordinator.py",
+    "/app/test_reports/pytest/iteration_147_upgrade_msi.xml"
+  ],
+  "action_items": [
+    "winops.package_cache_candidates: skip a Package Cache folder that cannot be read (catch OSError for each folder) so the registered InstallSource candidate is still checked. Make test_upgrade_msi_discovery_review.py::test_unreadable_foreign_cache_folder_does_not_abort pass.",
+    "Get-RoofSpanUpgradeDiagnostic.ps1: replace Join-Path with [System.IO.Path]::Combine (no drive check), add -ErrorAction SilentlyContinue to the Package Cache Get-ChildItem calls, and put candidate building inside try/catch so a JSON report is always printed.",
+    "Remove 'win32com.client' from roofspan-upgrade.spec hiddenimports (optional).",
+    "Run the real Windows check before release: build on Windows, run 'roofspan-upgrade.exe diagnose' and the PS script against an actual 0.4.8 install, then run the transactional-upgrade CI job. msi.dll behaviour has only been simulated."
+  ],
+  "critical_code_review_comments": [
+    "msiapi.py ctypes is correct for Windows x64. MSIHANDLE=c_ulong (32-bit under LLP64). LPWSTR argtypes accept create_unicode_buffer arrays. NULL persist via c_void_p/None = MSIDBOPEN_READONLY. The pcch two-pass logic matches the docs (on MORE_DATA it returns the length without the NUL; the code allocates n+2). The 39-char MsiEnumRelatedProductsW buffer is correct. Every handle is closed in finally. Checked with real ctypes marshaling against a C shim (Linux LP64 sizes).",
+    "uninstall() decides from state.json before any Windows Installer access. Every non-COMPLETE, stale or unreadable state returns 0 with no msiexec call, so a Burn rollback after a PREFLIGHT failure cannot remove the restored 0.4.8. When bundle 0.5.1 upgrades over 0.5.0, the old 0.5.0 coordinator's uninstall sees target 0.5.1, which is not its own version, and leaves the new install alone. Correct.",
+    "previous_msi.evaluate matches versions with exact string equality (VersionString vs ProductVersion). That is fine for 3-part versions; note it if 4-part versions are ever used.",
+    "diagnose runs before the logger is created and before Coordinator/StateStore (which calls makedirs). Verified that it creates no files."
+  ],
+  "updated_files": [
+    "/app/backend/tests/test_msiapi_ctypes_shim.py",
+    "/app/backend/tests/msi_shim/fakemsi.c",
+    "/app/backend/tests/test_upgrade_msi_discovery_review.py"
+  ],
+  "success_rate": {"backend": "98% (47/48 review+targeted tests; 393/393 regression; 33/33 PG coordinator+discovery)", "frontend": "N/A (skipped per request)"},
+  "seed_data_creation": "None. Only tmp_path dirs and /tmp/fakemsi_shim.so. Removed the literal '/app/windows/C:\\ProgramData\\RoofSpan\\images' dir that the regression created.",
+  "retest_needed": true,
+  "should_main_agent_self_test": true,
+  "context_for_next_testing_agent": "Run the review tests with: cd /app/backend && python -m pytest tests/test_upgrade_msi_discovery_review.py tests/test_msiapi_ctypes_shim.py -q (pytest.ini adds xdist; needs gcc). PG tests: PATH=/usr/lib/postgresql/15/bin:$PATH ROOFSPAN_UPGRADE_TEST_PG='127.0.0.1:55432:pw-test-super' python -m pytest tests/test_upgrade_coordinator.py from /app/windows. pwsh 7.4.6 is at /root/pwsh/pwsh (parse only; no COM). After the regression run, delete the literal dir '/app/windows/C:\\ProgramData\\RoofSpan\\images'.",
+  "rca of the issue": "Customer case (SIMULATED, machine not contacted): pywin32 dynamic dispatch called the parameterized properties RelatedProducts/ProductInfo as methods (DISPATCH_METHOD), and Windows Installer answered DISP_E_MEMBERNOTFOUND, so PREFLIGHT failed. Burn rollback then ran 'uninstall', which hit the same COM call and failed too. The fix uses native msi.dll through ctypes and makes uninstall decide from state.json first. The existing test_reproduce_old_failure_mode reproduces the old failure, and the field data replay selects 0.4.8 and rejects 0.1.0/0.1.3/0.2.0 and the stripped 7dd8aec.msi. Not reachable here: real msi.dll, real Burn rollback behaviour, Windows PowerShell 5.1 COM enumeration of StringList."
+}

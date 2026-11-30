@@ -4,6 +4,7 @@ r"""roofspan-upgrade.exe - transactional RoofSpan Office upgrade coordinator.
   roofspan-upgrade.exe run --msi <RoofSpanOffice-X.msi> [--previous-msi <path>]   (Burn upgrade path)
   roofspan-upgrade.exe resume                                                    (boot task / next setup)
   roofspan-upgrade.exe status
+  roofspan-upgrade.exe diagnose [--previous-msi <path>]                          (read-only Windows Installer report)
 
 Exit codes: 0 = COMPLETE (or nothing to recover), 1 = ROLLED_BACK (previous version healthy),
 2 = FAILED (manual recovery required; verified backup retained), 3 = usage error,
@@ -70,6 +71,92 @@ def _logger(data_root: str) -> logging.Logger:
     return log
 
 
+def uninstall(ops, data_root: str, log) -> int:
+    """Burn runs this both for a real bundle uninstall AND as the ROLLBACK of a failed `run` (e.g. a PREFLIGHT
+    failure that left the previous version untouched or restored). Office is removed ONLY when this coordinator
+    version COMPLETED the upgrade and exactly that version is installed. The decision is made from the state
+    file first, so a rollback never needs (or fails on) Windows Installer access."""
+    st = _load_state(data_root)
+    mine = build_identity.VERSION
+    completed_here = st.get("state") == "COMPLETE" and st.get("target_version") == mine
+    # A LATER attempt (another version) may have replaced state.json; the registry still records that this
+    # coordinator's version was completed. Never when the latest attempt is our own unfinished/failed run.
+    try:
+        completed_earlier = (st.get("target_version") != mine and st.get("state") in ("COMPLETE", "ROLLED_BACK")
+                             and ops.coordinated_version() == mine)
+    except Exception:  # noqa: BLE001
+        completed_earlier = False
+    if not (completed_here or completed_earlier):
+        log.info("uninstall: nothing to remove (last upgrade state %s for %s; this coordinator is %s); "
+                 "the installed RoofSpan Office is left in place", st.get("state"), st.get("target_version"), mine)
+        return 0
+    st = {**st, "target_version": mine}
+    try:
+        product = ops.installed_product()
+    except Exception as e:  # noqa: BLE001
+        log.error("uninstall: could not read the installed product (%s); nothing was removed", e)
+        return 0
+    if not product or product["version"] != st.get("target_version"):
+        log.info("uninstall: installed product %s is not %s; nothing removed", product and product["version"],
+                 st.get("target_version"))
+        return 0
+    rc = ops.msiexec(["/x", product["product_code"], "ROOFSPAN_COORDINATED=1"],
+                     os.path.join(data_root, "logs", "uninstall-office.log"))
+    return 0 if rc in (0, 1605, 3010) else rc
+
+
+def _load_state(data_root: str) -> dict:
+    try:
+        with open(os.path.join(data_root, "upgrade", "state.json"), encoding="utf-8") as f:
+            st = json.load(f)
+        return st if isinstance(st, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def diagnose(data_root: str, previous_msi_override: str | None = None, ops=None) -> dict:
+    """READ-ONLY: what an upgrade would discover. Writes nothing, needs no elevation, Python or repository."""
+    from upgrade import previous_msi
+    from upgrade.winops import UPGRADE_CODE, WinOps
+    ops = ops or WinOps()
+    r = {"tool": "roofspan-upgrade diagnose", "coordinator_version": build_identity.VERSION,
+         "coordinator_build_sha": build_identity.BUILD_SHA, "read_only": True, "elevated": is_elevated(),
+         "upgrade_code": UPGRADE_CODE, "installed_products": [], "installed_product": None,
+         "previous_msi": {"override": previous_msi_override, "selected": None, "candidates": []},
+         "upgrade_state": None, "errors": [], "ready_for_upgrade": False}
+    try:
+        r["installed_products"] = ops.installed_products()
+    except Exception as e:  # noqa: BLE001
+        r["errors"].append(f"installed product discovery: {e}")
+    if len(r["installed_products"]) == 1:
+        prev = r["installed_product"] = r["installed_products"][0]
+        try:
+            path, report = previous_msi.select(ops, prev, previous_msi_override)
+            r["previous_msi"].update({"selected": path, "candidates": report})
+            if not path:
+                r["errors"].append(previous_msi.failure_message(prev, report, previous_msi_override))
+        except Exception as e:  # noqa: BLE001
+            r["errors"].append(f"previous MSI discovery: {e}")
+    elif len(r["installed_products"]) > 1:
+        r["errors"].append("more than one RoofSpan Office product is registered")
+    elif not r["errors"]:
+        r["errors"].append("RoofSpan Office is not installed")
+    path = os.path.join(data_root, "upgrade", "state.json")
+    try:
+        with open(path, encoding="utf-8") as f:
+            st = json.load(f)
+        if not isinstance(st, dict):
+            raise ValueError("state.json is not an object")
+        r["upgrade_state"] = {k: st.get(k) for k in ("attempt_id", "state", "target_version", "error",
+                                                     "recovery_error", "updated_utc")}
+    except FileNotFoundError:
+        r["upgrade_state"] = "none"
+    except (OSError, ValueError) as e:
+        r["upgrade_state"] = f"not readable ({type(e).__name__}; run from an Administrator PowerShell to include it)"
+    r["ready_for_upgrade"] = bool(r["installed_product"] and r["previous_msi"]["selected"])
+    return r
+
+
 def main(argv=None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     if "--build-info" in argv:
@@ -83,6 +170,8 @@ def main(argv=None) -> int:
     sub.add_parser("resume")
     sub.add_parser("uninstall")
     sub.add_parser("status")
+    d = sub.add_parser("diagnose")
+    d.add_argument("--previous-msi", default="")
     args = ap.parse_args(argv)
     if args.cmd in PRIVILEGED_COMMANDS and not is_elevated():
         sys.stderr.write(f"roofspan-upgrade {args.cmd} must run elevated (Administrator or LocalSystem). RoofSpan Setup "
@@ -96,6 +185,10 @@ def main(argv=None) -> int:
     from upgrade.coordinator import Coordinator, StateStore
     from upgrade.winops import WinOps
 
+    if args.cmd == "diagnose":
+        report = diagnose(data_root, args.previous_msi or None)
+        print(json.dumps(report, indent=2, default=str))
+        return 0 if report["ready_for_upgrade"] else 1
     if args.cmd == "status":
         try:
             st = StateStore(os.path.join(data_root, "upgrade")).load() or {}
@@ -110,16 +203,7 @@ def main(argv=None) -> int:
     co = Coordinator(WinOps(), data_root, install_root, log, decrypt_super=decrypt_super_password,
                      self_exe=sys.executable if getattr(sys, "frozen", False) else None)
     if args.cmd == "uninstall":
-        ops = WinOps()
-        product = ops.installed_product()
-        st = StateStore(os.path.join(data_root, "upgrade")).load() or {}
-        # Burn also executes this as the ROLLBACK of a failed coordinator run. Only remove Office when the
-        # installed product is the version this coordinator COMPLETED; never remove a restored previous version.
-        if not product or st.get("state") != "COMPLETE" or product["version"] != st.get("target_version"):
-            return 0
-        rc = ops.msiexec(["/x", product["product_code"], "ROOFSPAN_COORDINATED=1"],
-                         os.path.join(data_root, "logs", "uninstall-office.log"))
-        return 0 if rc in (0, 1605, 3010) else rc
+        return uninstall(WinOps(), data_root, log)
     if args.cmd == "resume":
         return EXIT.get(co.resume(), 2)
     state = co.run(args.msi, build_identity.VERSION, args.previous_msi or None)

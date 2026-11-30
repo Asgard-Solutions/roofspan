@@ -3034,3 +3034,8 @@ reminders = Office Home + Field My Day lists only (no email/push).
 - update_key.py resolver/validator + update-signing-trust.json (production NOT provisioned); stage/build/Test-InstallerArtifact
   gates; make_manifest key/environment checks + self-verify; CI ephemeral dev keys; BUILD.md "Windows update signing".
 - Tests: Windows 369 passed / 106 skipped (Linux, simulated); testing agent iteration_146 100%. Actual Windows run outstanding.
+
+## 2026-11-30 — P0 upgrade PREFLIGHT fix (DISP_E_MEMBERNOTFOUND)
+- Native msi.dll discovery (upgrade/msiapi.py), previous MSI validation (upgrade/previous_msi.py), safe Burn rollback uninstall,
+  read-only `roofspan-upgrade.exe diagnose` + installer/scripts/Get-RoofSpanUpgradeDiagnostic.ps1, broker health check.
+- Tests: Linux simulated only (iterations 147/148). Real Windows upgrade outstanding (RC-14).

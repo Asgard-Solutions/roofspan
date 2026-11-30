@@ -346,8 +346,42 @@ start time. This fixture is not a release artifact; consult the CI result for th
   database is restored only from the verified backup of the same attempt.
 - **Schema guard:** the Windows backend never migrates an existing database at service start. An
   out-of-date or newer schema refuses to start and points to `RoofSpanSetup.exe`.
-- **Missing previous MSI:** if Burn's package cache no longer holds the previous full MSI, run
-  `RoofSpanSetup.exe PREVIOUSMSI=<path to RoofSpanOffice-<previous>.msi>`.
+- **Windows Installer access:** the coordinator uses the documented native `msi.dll` API. It calls
+  `MsiEnumRelatedProducts` and `MsiGetProductInfo` to find the installed product, and `MsiOpenDatabase` with
+  read-only `Property`/`Media`/`_Streams` queries to inspect MSI files. It does not use COM Automation.
+  - The 0.4.8 to 0.5.0 PREFLIGHT failure was `DISP_E_MEMBERNOTFOUND` `0x80020003`.
+  - Cause: pywin32 late binding called the parameterized properties `RelatedProducts`/`ProductInfo` as methods.
+  - Every Windows Installer error now names the `msi.dll` function, the operation and the return code.
+- **Previous MSI discovery (automatic):** the coordinator tries these locations, in this order:
+  1. the registered `InstallSource` + `PackageName`;
+  2. `LastUsedSource`;
+  3. `Package Cache\RoofSpanOfficeMsi-<installed version>`;
+  4. any other cached `RoofSpanOffice-*.msi`.
+
+  A candidate is accepted only if all of these hold:
+  - its ProductCode, ProductVersion and UpgradeCode equal the installed product;
+  - it has at least one embedded cabinet and no external cabinets;
+  - every embedded cabinet stream is present.
+
+  Older cached packages (for example 0.1.0, 0.1.3 and 0.2.0) and Windows' stripped `C:\Windows\Installer\*.msi` copy are therefore rejected. Each candidate and the reason it was rejected is logged and kept in `state.json` (`previous_msi_discovery`).
+- **Missing previous MSI:** if no valid package is found, run
+  `RoofSpanSetup.exe PREVIOUSMSI=<path to RoofSpanOffice-<previous>.msi>`. An explicit `PREVIOUSMSI` is
+  authoritative: if it is invalid, the upgrade stops before any change and does not silently use another package.
+- **Burn rollback (`uninstall`):** Burn also runs `roofspan-upgrade.exe uninstall` as the rollback of a failed
+  `run`. Office is removed only when `state.json` says this coordinator version reached `COMPLETE` and
+  exactly that version is installed. After a PREFLIGHT failure, a rolled-back attempt or a stale state from an
+  older coordinator, nothing is removed, and Windows Installer is not even queried.
+- **Read-only diagnostic (customer machines; no Python, Git, repository or D: drive):**
+  ```powershell
+  # Option 1: the compiled coordinator (from _stage\upgrade\ or C:\ProgramData\RoofSpan\upgrade\bin\)
+  & .\roofspan-upgrade.exe diagnose                       # JSON; exit 0 = ready for upgrade, 1 = not ready
+  & .\roofspan-upgrade.exe diagnose --previous-msi "C:\path\RoofSpanOffice-0.4.8.msi"
+  # Option 2: the standalone script (windows\installer\scripts\Get-RoofSpanUpgradeDiagnostic.ps1, copy anywhere)
+  powershell -NoProfile -ExecutionPolicy Bypass -File .\Get-RoofSpanUpgradeDiagnostic.ps1 -OutFile "$env:USERPROFILE\Desktop\roofspan-diag.json"
+  ```
+  Both only read Windows Installer registration and open MSI files read-only, and both report the installed
+  product, every candidate with its accept/reject reason, and the selected previous MSI. The coordinator also
+  adds the last upgrade state when it is readable (Administrator).
 - **Fault injection:** exists only in CI test builds (`stage.ps1 -TestFaultInjection`); release
   artifacts must report `fault_injection: false`.
 

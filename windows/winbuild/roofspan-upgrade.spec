@@ -8,7 +8,7 @@ WINDOWS = os.path.abspath(os.path.join(SPECPATH, ".."))
 BUILD_INFO_HOOK = os.environ.get("ROOFSPAN_BUILD_INFO_HOOK", "")
 RUNTIME_HOOKS = [BUILD_INFO_HOOK] if BUILD_INFO_HOOK and os.path.isfile(BUILD_INFO_HOOK) else []
 
-PYWIN32 = ["win32serviceutil", "win32service", "win32security", "win32crypt", "win32com.client",
+PYWIN32 = ["win32serviceutil", "win32service", "win32security", "win32crypt",
            "pywintypes", "win32api", "win32con", "winerror"]
 
 a = Analysis(
@@ -17,7 +17,7 @@ a = Analysis(
     binaries=[],
     datas=[],
     hiddenimports=["build_identity", "_roofspan_build_identity", "db_bootstrap", "upgrade.coordinator",
-                   "upgrade.pgops", "upgrade.winops", "psycopg", "psycopg_binary"] + PYWIN32,
+                   "upgrade.pgops", "upgrade.winops", "upgrade.msiapi", "upgrade.previous_msi", "psycopg", "psycopg_binary"] + PYWIN32,
     runtime_hooks=RUNTIME_HOOKS,
     excludes=[],
     noarchive=False,

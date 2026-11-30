@@ -11,9 +11,11 @@ import urllib.request
 
 SERVICES = ("RoofSpanBackend", "RoofSpanRelayConnector", "RoofSpanUpdateService")
 PG_SERVICE = "RoofSpanPostgreSQL"
+BROKER_SERVICE = "RoofSpanUpdateBroker"  # on demand (Manual); must exist, need not run
 REG_KEY = r"SOFTWARE\RoofSpan\Office\Upgrade"
 TASK_NAME = r"RoofSpan\UpgradeRecovery"
 UPGRADE_CODE = "{2B4DB236-63E2-4924-BC45-26B2EDE6D96F}"  # constants.wxi RoofSpanUpgradeCode
+PRODUCT_PROPS = ("InstallSource", "PackageName", "LastUsedSource", "LocalPackage", "ProductName")
 
 
 def _run(args: list, timeout: int = 600) -> subprocess.CompletedProcess:
@@ -64,65 +66,72 @@ class WinOps:
         p = _run(["msiexec.exe"] + args + ["/qn", "/norestart", "/l*v", log_path], timeout=3600)
         return p.returncode
 
-    def installed_product(self) -> dict | None:
-        """The installed RoofSpan Office MSI (by UpgradeCode): product code, version, local package info."""
-        import win32com.client
-        installer = win32com.client.Dispatch("WindowsInstaller.Installer")
-        for code in installer.RelatedProducts(UPGRADE_CODE):
-            info = {"product_code": code, "version": installer.ProductInfo(code, "VersionString")}
-            for prop in ("InstallSource", "PackageName", "LastUsedSource"):
+    def _msi(self):
+        from .msiapi import Msi
+        if not hasattr(self, "_msi_api"):
+            self._msi_api = Msi()
+        return self._msi_api
+
+    def installed_products(self) -> list:
+        """Every installed product with the RoofSpan Office UpgradeCode (native msi.dll; no COM)."""
+        msi, out = self._msi(), []
+        for code in msi.related_products(UPGRADE_CODE):
+            info = {"product_code": code, "version": msi.product_info(code, "VersionString")}
+            for prop in PRODUCT_PROPS:
                 try:
-                    info[prop] = installer.ProductInfo(code, prop)
-                except Exception:
+                    info[prop] = msi.product_info(code, prop) or ""
+                except Exception:  # noqa: BLE001 - optional source information
                     info[prop] = ""
-            return info
-        return None
+            out.append(info)
+        return out
+
+    def installed_product(self) -> dict | None:
+        """The single installed RoofSpan Office MSI: product code, version and source information."""
+        products = self.installed_products()
+        if len(products) > 1:
+            listed = ", ".join(f"{p['product_code']} {p['version']}" for p in products)
+            raise RuntimeError(f"more than one RoofSpan Office product is registered ({listed}); refusing to guess")
+        return products[0] if products else None
 
     def msi_properties(self, msi_path: str) -> dict:
-        import win32com.client
-        installer = win32com.client.Dispatch("WindowsInstaller.Installer")
-        db = installer.OpenDatabase(msi_path, 0)
+        """Read-only identity + cabinet inspection of an MSI file (native msi.dll; no COM)."""
+        msi = self._msi()
         out = {}
-        for prop in ("ProductCode", "ProductVersion", "UpgradeCode"):
-            view = db.OpenView(f"SELECT `Value` FROM `Property` WHERE `Property`='{prop}'")
-            view.Execute()
-            rec = view.Fetch()
-            out[prop] = rec.StringData(1) if rec else None
-            view.Close()
-        view = db.OpenView("SELECT `Cabinet` FROM `Media`")
-        view.Execute()
-        cabs = []
-        rec = view.Fetch()
-        while rec:
-            cabs.append(rec.StringData(1))
-            rec = view.Fetch()
-        view.Close()
+        for prop in ("ProductCode", "ProductVersion", "UpgradeCode", "ProductName"):
+            rows = msi.query(msi_path, f"SELECT `Value` FROM `Property` WHERE `Property`='{prop}'")
+            out[prop] = rows[0] if rows else None
+        cabs = [c for c in msi.query(msi_path, "SELECT `Cabinet` FROM `Media`") if c]
+        names = set(msi.query(msi_path, "SELECT `Name` FROM `_Streams`"))
         out["embedded_cabinets"] = [c for c in cabs if c.startswith("#")]
-        streams = db.OpenView("SELECT `Name` FROM `_Streams`")
-        streams.Execute()
-        names = set()
-        rec = streams.Fetch()
-        while rec:
-            names.add(rec.StringData(1))
-            rec = streams.Fetch()
-        streams.Close()
-        out["cabinets_present"] = all(c[1:] in names for c in out["embedded_cabinets"]) and bool(out["embedded_cabinets"])
+        out["external_cabinets"] = [c for c in cabs if not c.startswith("#")]
+        out["cabinets_present"] = bool(out["embedded_cabinets"]) and all(c[1:] in names for c in out["embedded_cabinets"])
         return out
 
     def package_cache_candidates(self, product: dict) -> list:
-        """Full MSIs that Burn cached for the installed bundle (Windows' own cached copy is stripped)."""
+        """Full MSIs Burn cached for the installed product, most likely first: the registered InstallSource +
+        PackageName, the registered LastUsedSource, the version's own cache folder, then any other cached
+        RoofSpanOffice-*.msi (validated later; older versions are rejected, never selected)."""
         out = []
-        src = product.get("InstallSource") or product.get("LastUsedSource", "").split(";")[-1]
-        name = product.get("PackageName")
-        if src and name:
-            out.append(os.path.join(src, name))
-        root = os.path.join(os.environ.get("ProgramData", r"C:\ProgramData"), "Package Cache")
+        name = product.get("PackageName") or ""
+        for src in [product.get("InstallSource") or ""] + [(product.get("LastUsedSource") or "").split(";")[-1]]:
+            if src and name:
+                out.append(os.path.join(src, name))
+        root = os.path.join(os.environ.get("ProgramData") or r"C:\ProgramData", "Package Cache")
         if os.path.isdir(root):
-            for d in os.listdir(root):
+            version = product.get("version") or ""
+            try:
+                entries = os.listdir(root)
+            except OSError:
+                entries = []
+            dirs = sorted(entries, key=lambda d: (not d.endswith("-" + version), d))
+            for d in dirs:
                 p = os.path.join(root, d)
-                if os.path.isdir(p):
-                    out += [os.path.join(p, f) for f in os.listdir(p) if f.lower().startswith("roofspanoffice-")
-                            and f.lower().endswith(".msi")]
+                try:  # another vendor's unreadable or vanishing folder must not hide the valid candidates
+                    names = sorted(os.listdir(p)) if os.path.isdir(p) else []
+                except OSError:
+                    continue
+                out += [os.path.join(p, f) for f in names if f.lower().startswith("roofspanoffice-")
+                        and f.lower().endswith(".msi")]
         return [p for p in dict.fromkeys(out) if os.path.isfile(p)]
 
     def free_bytes(self, path: str) -> int:
@@ -155,6 +164,15 @@ class WinOps:
 
     def remove_recovery_task(self) -> None:
         _run(["schtasks.exe", "/Delete", "/F", "/TN", TASK_NAME])
+
+    def coordinated_version(self) -> str | None:
+        """Version last COMPLETED by the coordinator (written only on COMPLETE)."""
+        import winreg
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, REG_KEY, 0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as k:
+                return winreg.QueryValueEx(k, "CoordinatedVersion")[0]
+        except OSError:
+            return None
 
     def set_coordinated_version(self, version: str) -> None:
         import winreg

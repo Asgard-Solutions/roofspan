@@ -1,5 +1,23 @@
 # RoofSpan Changelog
 
+## 2026-11 — P0 0.4.8 → 0.5.0 transactional upgrade: Windows Installer discovery (no version change)
+- **Root cause (confirmed by field COM diagnostic + coordinator PREFLIGHT HRESULT -2147352573):** `winops.installed_product()` called `installer.RelatedProducts(UPGRADE_CODE)` and `installer.ProductInfo(code, prop)` through pywin32 late-bound `Dispatch("WindowsInstaller.Installer")`. Those members are parameterized properties, and they were invoked as methods, which returns `DISP_E_MEMBERNOTFOUND`. `Record.StringData` in `msi_properties()` had the same flaw.
+- **Fix:** new `windows/upgrade/msiapi.py` uses the native msi.dll API through ctypes, with two-pass buffers and handles always closed. It raises `MsiError` naming the function, the operation and the return code. `winops` no longer uses COM; the change covers product discovery, MSI database/record reads and rollback product discovery.
+- **Previous MSI selection:** new `windows/upgrade/previous_msi.py`.
+  - Ordered candidates: the installed product's InstallSource/PackageName, then LastUsedSource, then the version's cache folder, then other cached MSIs.
+  - Each candidate is validated for ProductCode, version, UpgradeCode, embedded cabinets, no external cabinets and cabinet streams present.
+  - Older cached packages and the stripped Windows copy are rejected, with reasons logged and stored in `state.json`.
+  - An invalid `PREVIOUSMSI` override is never silently replaced.
+- **Burn rollback:** `uninstall` decides from `state.json` first. It removes Office only after this coordinator version reached COMPLETE; a PREFLIGHT failure, rollback or stale state removes nothing.
+- **Read-only diagnostic:** new `roofspan-upgrade.exe diagnose`, plus the standalone `installer/scripts/Get-RoofSpanUpgradeDiagnostic.ps1` (PowerShell 5.1, uses property access). Neither needs Python or the repository.
+- **Follow-ups from review:**
+  - An unreadable Package Cache folder no longer stops discovery.
+  - `uninstall` also honours the `CoordinatedVersion` registry value when a later attempt of another version rolled back, and treats a malformed `state.json` as nothing to remove.
+  - The PowerShell diagnostic always prints its JSON report.
+  - `win32com` was removed from the spec.
+- **Health check:** the coordinator now requires `RoofSpanUpdateBroker` to be registered after the new install; if it is missing, the upgrade rolls back.
+- **Tests (all on Linux; Windows behaviour simulated):** Windows suite 396 passed / 108 skipped. With a disposable PostgreSQL, the coordinator tests pass 9/9. Reviewer suites, including a C shim that loads the real ctypes signatures, pass 37/37. Testing agent: iterations 147 and 148. The upgrade has NOT yet been verified on a real Windows machine.
+
 ## 2026-11 — Windows update-signing configuration (Office 0.5.0, no version change)
 - New `windows/release/update_key.py`: the only place that resolves, validates, stages and re-checks the Ed25519 update public key. Precedence: `-UpdatePublicKey` > `ROOFSPAN_UPDATE_PUBLIC_KEY_PEM` > environment default. Production uses the approved key in `windows/release/update-signing-trust.json`; development uses a per-developer key in `%LOCALAPPDATA%\RoofSpan\update-signing-dev`. It rejects conflicts, private keys, placeholders, invalid PEM, non-Ed25519 keys and cross-environment keys.
 - `stage.ps1` / `build.ps1`: `-UpdateKeyEnvironment` (or `ROOFSPAN_UPDATE_KEY_ENVIRONMENT`) selects the key. The key is checked before staging starts and recorded in `stage-status.json`. build.ps1 re-checks it byte-for-byte, re-stages (or stops with `-NoAutoStage`) when it changed, re-checks it again before WiX, and records provenance in `build-metadata.json`. A development key always means not releasable. The old missing-key warning is gone.
