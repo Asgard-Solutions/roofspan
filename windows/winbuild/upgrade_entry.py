@@ -77,11 +77,20 @@ def uninstall(ops, data_root: str, log) -> int:
     version COMPLETED the upgrade and exactly that version is installed. The decision is made from the state
     file first, so a rollback never needs (or fails on) Windows Installer access."""
     st = _load_state(data_root)
-    if st.get("state") != "COMPLETE" or st.get("target_version") != build_identity.VERSION:
+    mine = build_identity.VERSION
+    completed_here = st.get("state") == "COMPLETE" and st.get("target_version") == mine
+    # A LATER attempt (another version) may have replaced state.json; the registry still records that this
+    # coordinator's version was completed. Never when the latest attempt is our own unfinished/failed run.
+    try:
+        completed_earlier = (st.get("target_version") != mine and st.get("state") in ("COMPLETE", "ROLLED_BACK")
+                             and ops.coordinated_version() == mine)
+    except Exception:  # noqa: BLE001
+        completed_earlier = False
+    if not (completed_here or completed_earlier):
         log.info("uninstall: nothing to remove (last upgrade state %s for %s; this coordinator is %s); "
-                 "the installed RoofSpan Office is left in place", st.get("state"), st.get("target_version"),
-                 build_identity.VERSION)
+                 "the installed RoofSpan Office is left in place", st.get("state"), st.get("target_version"), mine)
         return 0
+    st = {**st, "target_version": mine}
     try:
         product = ops.installed_product()
     except Exception as e:  # noqa: BLE001

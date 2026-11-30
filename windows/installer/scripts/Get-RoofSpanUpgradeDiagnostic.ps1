@@ -8,7 +8,7 @@
   Copy this file anywhere (e.g. a USB stick) and run:
     powershell -NoProfile -ExecutionPolicy Bypass -File .\Get-RoofSpanUpgradeDiagnostic.ps1
     ... -PreviousMsi "C:\path\RoofSpanOffice-0.4.8.msi"      (check a specific PREVIOUSMSI instead)
-    ... -OutFile "$env:USERPROFILE\Desktop\roofspan-upgrade-diagnostic.json"
+    ... -OutFile "$env:USERPROFILE\Desktop\roofspan-upgrade-diagnostic.json"   (the only file it ever writes)
 
   The compiled coordinator offers the same report:  roofspan-upgrade.exe diagnose [--previous-msi <path>]
 #>
@@ -25,7 +25,10 @@ function Get-MsiRows([string]$Path, [string]$Sql) {
   $view = Call $db "OpenView" @($Sql)
   Call $view "Execute" $null | Out-Null
   $rows = @()
-  while ($rec = Call $view "Fetch" $null) { $rows += [string](Get-Prop $rec "StringData" @(1)) }
+  while ($rec = Call $view "Fetch" $null) {
+    $rows += [string](Get-Prop $rec "StringData" @(1))
+    [System.Runtime.InteropServices.Marshal]::ReleaseComObject($rec) | Out-Null
+  }
   Call $view "Close" $null | Out-Null
   [System.Runtime.InteropServices.Marshal]::ReleaseComObject($view) | Out-Null
   [System.Runtime.InteropServices.Marshal]::ReleaseComObject($db) | Out-Null
@@ -52,7 +55,7 @@ function Test-Candidate($Prev, [string]$Path) {
   elseif ($p.ProductCode -ne $Prev.product_code) { $r.reason = "ProductCode $($p.ProductCode) is not the installed product" }
   elseif ($external.Count) { $r.reason = "uses external cabinets" }
   elseif (-not $embedded.Count) { $r.reason = "has no embedded cabinet (not a full MSI)" }
-  elseif (@($embedded | Where-Object { $streams -notcontains $_.Substring(1) }).Count) { $r.reason = "embedded cabinet streams are missing (stripped copy)" }
+  elseif (@($embedded | Where-Object { $streams -cnotcontains $_.Substring(1) }).Count) { $r.reason = "embedded cabinet streams are missing (stripped copy)" }
   else { $r.ok = $true }
   return $r
 }
@@ -73,17 +76,22 @@ try {
 if ($report.installed_products.Count -eq 1) {
   $prev = $report.installed_products[0]
   $cands = @()
-  if ($PreviousMsi) { $cands = @($PreviousMsi) } else {
-    if ($prev.InstallSource -and $prev.PackageName) { $cands += (Join-Path $prev.InstallSource $prev.PackageName) }
-    $last = ($prev.LastUsedSource -split ";")[-1]
-    if ($last -and $prev.PackageName) { $cands += (Join-Path $last $prev.PackageName) }
-    $root = Join-Path $env:ProgramData "Package Cache"
-    if (Test-Path $root) {
-      $dirs = Get-ChildItem $root -Directory | Sort-Object { -not $_.Name.EndsWith("-" + $prev.version) }, Name
-      foreach ($d in $dirs) { $cands += @(Get-ChildItem $d.FullName -File -Filter "RoofSpanOffice-*.msi" | Sort-Object Name | ForEach-Object FullName) }
+  try {
+    if ($PreviousMsi) { $cands = @($PreviousMsi) } else {
+      # Path.Combine never touches the drive (a registered source on a missing D:/USB/DVD must not abort the report).
+      if ($prev.InstallSource -and $prev.PackageName) { $cands += [System.IO.Path]::Combine($prev.InstallSource, $prev.PackageName) }
+      $last = ($prev.LastUsedSource -split ";")[-1]
+      if ($last -and $prev.PackageName) { $cands += [System.IO.Path]::Combine($last, $prev.PackageName) }
+      $root = [System.IO.Path]::Combine($env:ProgramData, "Package Cache")
+      if (Test-Path -LiteralPath $root) {
+        $dirs = Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue | Sort-Object { -not $_.Name.EndsWith("-" + $prev.version) }, Name
+        foreach ($d in $dirs) {
+          $cands += @(Get-ChildItem -LiteralPath $d.FullName -File -Filter "RoofSpanOffice-*.msi" -ErrorAction SilentlyContinue | Sort-Object Name | ForEach-Object FullName)
+        }
+      }
+      $cands = @($cands | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf -ErrorAction SilentlyContinue } | Select-Object -Unique)
     }
-    $cands = @($cands | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -Unique)
-  }
+  } catch { $report.errors += "candidate search: $($_.Exception.Message)" }
   foreach ($c in $cands) {
     $r = Test-Candidate $prev $c
     $report.previous_msi.candidates += $r

@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="utf-8"?><testsuites name="pytest tests"><testsuite name="pytest" errors="0" failures="1" skipped="0" tests="14" time="0.442" timestamp="2026-11-30T19:07:41.913456+00:00" hostname="agent-env-ec6ac9d0-ca77-4fdd-9ee8-4c2a2c514363"><testcase classname="tests.test_upgrade_msi_discovery_review" name="test_unreadable_foreign_cache_folder_does_not_abort" time="0.003"><failure message="Failed: one unreadable Package Cache folder aborts previous-MSI discovery: [Errno 13] Access is denied: '/tmp/pytest-of-root/pytest-20/popen-gw0/test_unreadable_foreign_cache_0/ProgramData/Package Cache/{AAAA-other-vendor}v1.0'">field_machine = {'products': {'{1D047E28-EC86-432A-B03C-EC5BB86BA93C}': {'VersionString': '0.4.8', 'InstallSource': '/tmp/pytest-of-ro... 'local': '/tmp/pytest-of-root/pytest-20/popen-gw0/test_unreadable_foreign_cache_0/Windows/Installer/7dd8aec.msi', ...}
+monkeypatch = &lt;_pytest.monkeypatch.MonkeyPatch object at 0xfd19ea112110&gt;
+
+    def test_unreadable_foreign_cache_folder_does_not_abort(field_machine, monkeypatch):
+        cache = field_machine["tmp"] / "ProgramData" / "Package Cache"
+        (cache / "{AAAA-other-vendor}v1.0").mkdir()
+        real = os.listdir
+    
+        def listdir(p):
+            if "other-vendor" in str(p):
+                raise PermissionError(13, "Access is denied", str(p))
+            return real(p)
+        monkeypatch.setattr(os, "listdir", listdir)
+        ops = FakeWinOps(FakeDll(field_machine["products"], field_machine["dbs"]))
+        prev = ops.installed_product()
+        try:
+&gt;           path, _ = previous_msi.select(ops, prev, None)
+                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests/test_upgrade_msi_discovery_review.py:34: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+../windows/upgrade/previous_msi.py:53: in select
+    candidates = [override] if override else ops.package_cache_candidates(prev)
+                                             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+../windows/upgrade/winops.py:126: in package_cache_candidates
+    out += [os.path.join(p, f) for f in sorted(os.listdir(p)) if f.lower().startswith("roofspanoffice-")
+                                               ^^^^^^^^^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+p = '/tmp/pytest-of-root/pytest-20/popen-gw0/test_unreadable_foreign_cache_0/ProgramData/Package Cache/{AAAA-other-vendor}v1.0'
+
+    def listdir(p):
+        if "other-vendor" in str(p):
+&gt;           raise PermissionError(13, "Access is denied", str(p))
+E           PermissionError: [Errno 13] Access is denied: '/tmp/pytest-of-root/pytest-20/popen-gw0/test_unreadable_foreign_cache_0/ProgramData/Package Cache/{AAAA-other-vendor}v1.0'
+
+tests/test_upgrade_msi_discovery_review.py:28: PermissionError
+
+During handling of the above exception, another exception occurred:
+
+field_machine = {'products': {'{1D047E28-EC86-432A-B03C-EC5BB86BA93C}': {'VersionString': '0.4.8', 'InstallSource': '/tmp/pytest-of-ro... 'local': '/tmp/pytest-of-root/pytest-20/popen-gw0/test_unreadable_foreign_cache_0/Windows/Installer/7dd8aec.msi', ...}
+monkeypatch = &lt;_pytest.monkeypatch.MonkeyPatch object at 0xfd19ea112110&gt;
+
+    def test_unreadable_foreign_cache_folder_does_not_abort(field_machine, monkeypatch):
+        cache = field_machine["tmp"] / "ProgramData" / "Package Cache"
+        (cache / "{AAAA-other-vendor}v1.0").mkdir()
+        real = os.listdir
+    
+        def listdir(p):
+            if "other-vendor" in str(p):
+                raise PermissionError(13, "Access is denied", str(p))
+            return real(p)
+        monkeypatch.setattr(os, "listdir", listdir)
+        ops = FakeWinOps(FakeDll(field_machine["products"], field_machine["dbs"]))
+        prev = ops.installed_product()
+        try:
+            path, _ = previous_msi.select(ops, prev, None)
+        except PermissionError as e:
+&gt;           pytest.fail(f"one unreadable Package Cache folder aborts previous-MSI discovery: {e}")
+E           Failed: one unreadable Package Cache folder aborts previous-MSI discovery: [Errno 13] Access is denied: '/tmp/pytest-of-root/pytest-20/popen-gw0/test_unreadable_foreign_cache_0/ProgramData/Package Cache/{AAAA-other-vendor}v1.0'
+
+tests/test_upgrade_msi_discovery_review.py:36: Failed</failure></testcase><testcase classname="tests.test_upgrade_msi_discovery_review" name="test_no_registered_source_still_prefers_installed_version" time="0.002" /><testcase classname="tests.test_upgrade_msi_discovery_review" name="test_guid_case_insensitive" time="0.002" /><testcase classname="tests.test_upgrade_msi_discovery_review" name="test_main_uninstall_never_removes[ROLLED_BACK]" time="0.003" /><testcase classname="tests.test_upgrade_msi_discovery_review" name="test_main_uninstall_never_removes[FAILED]" time="0.002" /><testcase classname="tests.test_upgrade_msi_discovery_review" name="test_main_uninstall_never_removes[PREFLIGHT]" time="0.002" /><testcase classname="tests.test_upgrade_msi_discovery_review" name="test_main_uninstall_never_removes[COMPLETE_OLD]" time="0.002" /><testcase classname="tests.test_upgrade_msi_discovery_review" name="test_main_uninstall_never_removes[None]" time="0.002" /><testcase classname="tests.test_upgrade_msi_discovery_review" name="test_main_uninstall_never_removes[CORRUPT]" time="0.002" /><testcase classname="tests.test_upgrade_msi_discovery_review" name="test_main_diagnose_writes_nothing" time="0.002" /><testcase classname="tests.test_upgrade_msi_discovery_review" name="test_main_diagnose_ready_exit_0" time="0.003" /><testcase classname="tests.test_msiapi_ctypes_shim" name="test_related_products" time="0.064" /><testcase classname="tests.test_msiapi_ctypes_shim" name="test_product_info_short_long_unknown" time="0.001" /><testcase classname="tests.test_msiapi_ctypes_shim" name="test_query_readonly_and_handles_closed" time="0.001" /></testsuite></testsuites>

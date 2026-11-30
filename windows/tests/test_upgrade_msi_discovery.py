@@ -290,8 +290,11 @@ def test_coordinator_records_discovery_and_raises_actionable_error(field_machine
 # ---------------- Burn rollback: `uninstall` ----------------
 
 class RecordingOps:
-    def __init__(self, product=None, boom=False):
-        self.product, self.boom, self.calls = product, boom, []
+    def __init__(self, product=None, boom=False, coordinated=None):
+        self.product, self.boom, self.calls, self.coordinated = product, boom, [], coordinated
+
+    def coordinated_version(self):
+        return self.coordinated
 
     def installed_product(self):
         self.calls.append("installed_product")
@@ -386,3 +389,31 @@ def test_standalone_powershell_diagnostic_uses_property_access_and_parses():
                               f"$e=$null; [System.Management.Automation.Language.Parser]::ParseFile('{p}',[ref]$null,[ref]$e) | Out-Null; $e.Count"],
                              capture_output=True, text=True, timeout=60)
         assert out.stdout.strip() == "0", out.stdout + out.stderr
+
+
+def test_later_rolled_back_attempt_does_not_block_real_uninstall_of_completed_version(tmp_path):
+    root = _state(tmp_path, state="ROLLED_BACK", target_version="9.9.9")
+    ops = RecordingOps({"product_code": "{NEW}", "version": build_identity.VERSION}, coordinated=build_identity.VERSION)
+    assert upgrade_entry.uninstall(ops, root, LOG) == 0 and ("msiexec", "/x") in ops.calls
+
+
+def test_own_failed_run_never_removed_even_if_registry_says_completed(tmp_path):
+    for state in ("ROLLED_BACK", "FAILED"):
+        root = _state(tmp_path, state=state, target_version=build_identity.VERSION)
+        ops = RecordingOps({"product_code": PRODUCT, "version": build_identity.VERSION}, coordinated=build_identity.VERSION)
+        assert upgrade_entry.uninstall(ops, root, LOG) == 0 and ("msiexec", "/x") not in ops.calls
+    root = _state(tmp_path, state="FAILED", target_version="9.9.9")
+    ops = RecordingOps({"product_code": PRODUCT, "version": build_identity.VERSION}, coordinated=build_identity.VERSION)
+    assert upgrade_entry.uninstall(ops, root, LOG) == 0 and ("msiexec", "/x") not in ops.calls
+
+
+def test_unreadable_cache_folder_does_not_hide_valid_candidate(field_machine, monkeypatch):
+    ops = FakeWinOps(FakeDll(field_machine["products"], field_machine["dbs"]))
+    prev = ops.installed_product()
+    real = os.listdir
+    def listdir(p):
+        if str(p).endswith("RoofSpanOfficeMsi-0.1.0"):
+            raise PermissionError(13, "denied")
+        return real(p)
+    monkeypatch.setattr(os, "listdir", listdir)
+    assert previous_msi.select(ops, prev, None)[0] == field_machine["files"]["0.4.8"]

@@ -119,12 +119,19 @@ class WinOps:
         root = os.path.join(os.environ.get("ProgramData") or r"C:\ProgramData", "Package Cache")
         if os.path.isdir(root):
             version = product.get("version") or ""
-            dirs = sorted(os.listdir(root), key=lambda d: (not d.endswith("-" + version), d))
+            try:
+                entries = os.listdir(root)
+            except OSError:
+                entries = []
+            dirs = sorted(entries, key=lambda d: (not d.endswith("-" + version), d))
             for d in dirs:
                 p = os.path.join(root, d)
-                if os.path.isdir(p):
-                    out += [os.path.join(p, f) for f in sorted(os.listdir(p)) if f.lower().startswith("roofspanoffice-")
-                            and f.lower().endswith(".msi")]
+                try:  # another vendor's unreadable or vanishing folder must not hide the valid candidates
+                    names = sorted(os.listdir(p)) if os.path.isdir(p) else []
+                except OSError:
+                    continue
+                out += [os.path.join(p, f) for f in names if f.lower().startswith("roofspanoffice-")
+                        and f.lower().endswith(".msi")]
         return [p for p in dict.fromkeys(out) if os.path.isfile(p)]
 
     def free_bytes(self, path: str) -> int:
@@ -157,6 +164,15 @@ class WinOps:
 
     def remove_recovery_task(self) -> None:
         _run(["schtasks.exe", "/Delete", "/F", "/TN", TASK_NAME])
+
+    def coordinated_version(self) -> str | None:
+        """Version last COMPLETED by the coordinator (written only on COMPLETE)."""
+        import winreg
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, REG_KEY, 0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as k:
+                return winreg.QueryValueEx(k, "CoordinatedVersion")[0]
+        except OSError:
+            return None
 
     def set_coordinated_version(self, version: str) -> None:
         import winreg

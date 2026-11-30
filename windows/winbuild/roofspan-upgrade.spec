@@ -8,7 +8,7 @@ WINDOWS = os.path.abspath(os.path.join(SPECPATH, ".."))
 BUILD_INFO_HOOK = os.environ.get("ROOFSPAN_BUILD_INFO_HOOK", "")
 RUNTIME_HOOKS = [BUILD_INFO_HOOK] if BUILD_INFO_HOOK and os.path.isfile(BUILD_INFO_HOOK) else []
 
-PYWIN32 = ["win32serviceutil", "win32service", "win32security", "win32crypt", "win32com.client",
+PYWIN32 = ["win32serviceutil", "win32service", "win32security", "win32crypt",
            "pywintypes", "win32api", "win32con", "winerror"]
 
 a = Analysis(
