@@ -100,6 +100,13 @@ def uninstall(ops, data_root: str, log) -> int:
         log.info("uninstall: installed product %s is not %s; nothing removed", product and product["version"],
                  st.get("target_version"))
         return 0
+    from upgrade.winops import STOP_ORDER
+    for name in STOP_ORDER:   # dependents first, so msiexec never meets a running dependent (error 1051)
+        try:
+            rec = ops.stop_service(name)
+            log.info("uninstall: stop %s: %s", name, (rec or {}).get("outcome"))
+        except Exception as e:  # noqa: BLE001 - Windows Installer's own StopServices still runs
+            log.warning("uninstall: stop %s failed (%s); continuing with Windows Installer removal", name, e)
     rc = ops.msiexec(["/x", product["product_code"], "ROOFSPAN_COORDINATED=1"],
                      os.path.join(data_root, "logs", "uninstall-office.log"))
     return 0 if rc in (0, 1605, 3010) else rc

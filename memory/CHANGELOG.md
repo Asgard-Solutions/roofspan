@@ -1,5 +1,14 @@
 # RoofSpan Changelog
 
+## 2026-12-01 — P0 service dependency conflict: field evidence confirms the fix already in place (no version change)
+- **Field evidence:** `sc enumdepend RoofSpanBackend` lists RoofSpanRelayConnector as RUNNING. `sc qc RoofSpanBackend` shows it depends on RoofSpanPostgreSQL. The Relay `outbox/lease` calls kept succeeding during the whole 120 s window, so the Relay Connector was never stopped. This matches the root cause found on 2026-11-30.
+- **The field build 01a496a predates that fix.** The current source already stops UpdateService → RelayConnector → Backend, keeps PostgreSQL running, starts Backend → RelayConnector → UpdateService, checks every control, and raises 1051 at once.
+- **Added:**
+  - The coordinator test model now enforces the installed dependency graph both ways: stopping a parent while a dependent runs → 1051, and starting a service auto-starts its dependencies.
+  - A regression test runs the old Backend-first order and confirms 1051, `ROLLED_BACK`, no MSI install, and unchanged data.
+  - A real uninstall now stops services dependents-first before `msiexec /x`.
+- **Tests (Linux; Windows simulated):** Windows suite 438 passed / 116 skipped. Coordinator tests pass 17/17 against real PostgreSQL. Review suites pass 47/47. Real Windows upgrade still required.
+
 ## 2026-11-30 — P0 0.4.8 → 0.5.0: "service RoofSpanBackend did not stop" (no version change)
 - **Root cause (coordinator, not the 0.4.8 backend):**
   - `RoofSpanRelayConnector` declares `<ServiceDependency Id="RoofSpanBackend"/>`, the same in 0.4.8 and 0.5.0.

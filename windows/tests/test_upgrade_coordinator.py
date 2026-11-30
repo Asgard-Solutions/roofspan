@@ -85,6 +85,10 @@ def _snapshot():
     return rev, rows, tables
 
 
+# Installed dependencies (RoofSpan.wxs; confirmed on the 0.4.8 machine with `sc qc` / `sc enumdepend`).
+DEPENDS_ON = {"RoofSpanBackend": ("RoofSpanPostgreSQL",), "RoofSpanRelayConnector": ("RoofSpanBackend",)}
+
+
 def _msi_calls(ops):
     return [x for x in ops.calls if isinstance(x, list)]
 
@@ -112,9 +116,10 @@ class FakeOps:
         if self.fail.get("stop") == n:
             from upgrade.svcctl import ServiceControlError
             raise ServiceControlError(n, "stop", None, "still stop_pending after 120s", {"service": n, "outcome": "timeout"})
-        if n == "RoofSpanBackend" and self.services.get("RoofSpanRelayConnector") == "running":
+        running_dependents = [d for d, parents in DEPENDS_ON.items() if n in parents and self.services.get(d) == "running"]
+        if running_dependents:   # real SCM rule: refused, nothing stops
             from upgrade.svcctl import ERROR_DEPENDENT_SERVICES_RUNNING, ServiceControlError
-            raise ServiceControlError(n, "stop", ERROR_DEPENDENT_SERVICES_RUNNING)   # real SCM rule
+            raise ServiceControlError(n, "stop", ERROR_DEPENDENT_SERVICES_RUNNING, f"stop {', '.join(running_dependents)} first")
         if n in self.services:
             self.services[n] = "stopped"
         return {"service": n, "requested": "stop", "outcome": "stopped"}
@@ -129,6 +134,10 @@ class FakeOps:
 
     def start_service(self, n):
         self.calls.append(("start", n))
+        for parent in DEPENDS_ON.get(n, ()):   # the SCM starts dependencies first (as installed)
+            if self.services.get(parent) != "running":
+                self.calls.append(("auto-start", parent))
+                self.services[parent] = "running"
         self.services[n] = "running"
         if n == "RoofSpanBackend":
             log = self.root / "data" / "logs" / "backend-service.log"
@@ -424,3 +433,26 @@ def test_recovery_after_install_stops_dependents_first(env, tmp_path):
     stops = [x[1] for x in ops.calls if isinstance(x, tuple) and x[0] == "stop"]
     assert stops[3:6] == ["RoofSpanUpdateService", "RoofSpanRelayConnector", "RoofSpanBackend"]
     assert ops.installed["version"] == PREV
+
+
+
+def test_old_backend_first_order_is_refused_by_the_dependency_model(env, tmp_path, monkeypatch):
+    """Regression for the field failure: with the 0.4.8-era order the strict fake refuses with 1051 and the
+    upgrade aborts before any change (Relay Connector kept running, exactly as the field log showed)."""
+    import upgrade.coordinator as co
+    monkeypatch.setattr(co, "STOP_ORDER", ("RoofSpanBackend", "RoofSpanRelayConnector", "RoofSpanUpdateService"))
+    c, ops, data, cfg = env()
+    before = _snapshot()
+    assert c.run(str(tmp_path / "new.msi"), NEW) == "ROLLED_BACK"
+    assert "1051" in c.st["error"] and "RoofSpanRelayConnector" in c.st["error"]
+    assert _msi_calls(ops) == [] and _snapshot() == before
+    assert all(ops.services[s] == "running" for s in ("RoofSpanBackend", "RoofSpanRelayConnector", "RoofSpanUpdateService"))
+
+
+def test_no_backend_start_without_postgresql_and_no_relay_without_backend(env, tmp_path):
+    c, ops, data, cfg = env()
+    assert c.run(str(tmp_path / "new.msi"), NEW) == "COMPLETE"
+    assert not [x for x in ops.calls if isinstance(x, tuple) and x[0] == "auto-start"]   # order alone satisfied deps
+    starts = [x[1] for x in ops.calls if isinstance(x, tuple) and x[0] == "start"]
+    after_install = starts[starts.index("RoofSpanBackend"):]
+    assert after_install.index("RoofSpanBackend") < after_install.index("RoofSpanRelayConnector")
