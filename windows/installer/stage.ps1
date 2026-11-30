@@ -16,6 +16,19 @@ param(
 )
 $ErrorActionPreference = "Stop"
 
+# _stage\stage-status.json records whether staging COMPLETED for this source, or where it failed, so build.ps1
+# can report the real cause (or re-stage) instead of only "missing file".
+$script:stageStatusPath = $null
+$script:stageStep = "preflight"
+try { $script:stageSha = (& git -C (Join-Path $PSScriptRoot "..\..") rev-parse HEAD) } catch { $script:stageSha = "" }
+$script:stageVersion = (Get-Content (Join-Path $PSScriptRoot "..\VERSION") -Raw).Trim()
+function Write-StageStatus([string]$State, [string]$ErrorText = "") {
+  if (-not $script:stageStatusPath) { return }
+  [ordered]@{ state = $State; step = $script:stageStep; git_sha = "$($script:stageSha)".Trim(); version = $script:stageVersion;
+              error = $ErrorText; updated = (Get-Date).ToString("o") } | ConvertTo-Json | Set-Content -Path $script:stageStatusPath -Encoding UTF8
+}
+trap { Write-StageStatus "failed" $_.Exception.Message; break }
+
 function Resolve-AbsPath([string]$p) {
   if ([System.IO.Path]::IsPathRooted($p)) { return [System.IO.Path]::GetFullPath($p) }
   return [System.IO.Path]::GetFullPath((Join-Path (Get-Location).Path $p))
@@ -43,6 +56,9 @@ $config   = Join-Path $stageRoot "config-templates"
 
 if (Test-Path $stageRoot) { Remove-Item $stageRoot -Recurse -Force }
 $null = New-Item -ItemType Directory -Force -Path $stageRoot,$services,$frontend,$shell,$runtime,$config
+$script:stageStatusPath = Join-Path $stageRoot "stage-status.json"
+$script:stageStep = "services (build_exes.ps1)"
+Write-StageStatus "in_progress"
 
 # 1) Windows services.
 $upgradeDir = Join-Path $stageRoot "upgrade"   # Burn bundle payload only (NOT harvested into the MSI)
@@ -52,6 +68,7 @@ if ($TestFaultInjection) { $faultArgs["TestFaultInjection"] = $true }
 if ($LASTEXITCODE -ne 0) { throw "RoofSpan service executable build failed." }
 
 # 2) Office frontend production build.
+$script:stageStep = "office frontend (yarn install + build-office-frontend.js)"
 Push-Location $feDirResolved
 try {
   yarn install --frozen-lockfile
@@ -71,6 +88,7 @@ if ($LASTEXITCODE -ne 0) { throw "Staged Office frontend rejected: it points at 
 
 # 3) Native desktop shell. This is a self-contained WinForms + WebView2 host. The customer sees a normal
 # RoofSpan Office application window; the local HTTP endpoint stays an internal implementation detail.
+$script:stageStep = "desktop shell (dotnet publish)"
 Write-Host "==> Building native RoofSpan Office desktop shell"
 dotnet publish $shellProject -c Release -r win-x64 --self-contained true -o $shell `
   -p:PublishSingleFile=false -p:DebugType=None -p:DebugSymbols=false
@@ -80,6 +98,7 @@ if (-not (Test-Path (Join-Path $shell "RoofSpanOffice.exe"))) {
 }
 
 # 4) Build the Windows icon from the canonical RoofSpan app icon.
+$script:stageStep = "application icon"
 $brandPng = Join-Path $feDirResolved "public\brand\roofspan-appicon.png"
 $roofspanIco = Join-Path $runtime "RoofSpan.ico"
 if (-not (Test-Path $brandPng)) { throw "RoofSpan app icon not found at '$brandPng'." }
@@ -101,6 +120,7 @@ try {
 if (-not (Test-Path $roofspanIco)) { throw "Failed to generate RoofSpan.ico for Windows shell integration." }
 
 # 5) Config templates + update PUBLIC key.
+$script:stageStep = "config templates"
 Copy-Item (Join-Path $PSScriptRoot "..\winbuild\config\*") $config -Recurse -Force
 if ($UpdatePublicKey) {
   Copy-Item $UpdatePublicKey (Join-Path $config "update_public_key.pem") -Force
@@ -124,8 +144,12 @@ $requiredStage = @(
   (Join-Path $runtime "RoofSpan.ico"),
   $config
 )
+$script:stageStep = "final stage check"
 foreach ($p in $requiredStage) {
   if (-not (Test-Path $p)) { throw "Stage incomplete - missing '$p'. Staging did NOT complete." }
 }
 
+$script:stageStep = "done"
+Write-StageStatus "complete"
 Write-Host "==> Stage assembled at $stageRoot"
+Write-Host "==> Stage source $("$($script:stageSha)".Trim()), version $($script:stageVersion)"

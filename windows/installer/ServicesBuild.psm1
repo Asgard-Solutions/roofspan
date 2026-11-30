@@ -57,5 +57,27 @@ function Assert-ServicesBuildManifest {
   return $m
 }
 
+# Runs `<exe> --build-info` in THIS process tree and captures its output. Some executables (roofspan-upgrade.exe)
+# request elevation in their manifest; PowerShell's `& exe` would relaunch those through UAC in a separate
+# window and capture nothing. Process.Start with UseShellExecute=$false never relaunches; RunAsInvoker lets
+# the elevation-requesting exe run unelevated (--build-info needs no admin rights).
+function Invoke-BuildInfoProbe([string]$ExePath) {
+  $psi = New-Object System.Diagnostics.ProcessStartInfo
+  $psi.FileName = $ExePath
+  $psi.Arguments = "--build-info"
+  $psi.UseShellExecute = $false
+  $psi.CreateNoWindow = $true
+  $psi.RedirectStandardOutput = $true
+  $psi.RedirectStandardError = $true
+  $psi.EnvironmentVariables["__COMPAT_LAYER"] = "RunAsInvoker"
+  try { $p = [System.Diagnostics.Process]::Start($psi) }
+  catch { throw "Could not start '$ExePath --build-info': $($_.Exception.Message)" }
+  $errTask = $p.StandardError.ReadToEndAsync()
+  $stdout = $p.StandardOutput.ReadToEnd()
+  if (-not $p.WaitForExit(120000)) { try { $p.Kill() } catch {} ; throw "'$ExePath --build-info' did not finish within 120 s." }
+  $p.WaitForExit()
+  return @{ Output = @($stdout -split "`r?`n" | Where-Object { $_ -ne "" }); ExitCode = $p.ExitCode; StdErr = $errTask.Result }
+}
+
 Export-ModuleMember -Function Get-RoofSpanRequiredServices, Get-ServicesBuildManifestPath, Get-ServiceExeSha256,
-  Write-ServicesBuildManifest, Assert-ServicesBuildManifest
+  Write-ServicesBuildManifest, Assert-ServicesBuildManifest, Invoke-BuildInfoProbe
