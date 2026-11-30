@@ -50,7 +50,7 @@ Control Plane deployment prepared (CONTROL_PLANE_DEPLOYMENT_RC.md), NOT deployed
 Outstanding before production:
 - **RC-1 Physical Android + iOS acceptance** (owner) — memory/FIELD_FOLLOWUP_DEVICE_CHECKLIST.md (now incl. photos + upgrade). NOT yet performed.
 - **RC-2 Installed Windows Office build (non-elevated, commit 484c072) + fresh install + upgrade + rollback + recovery + uninstall** (owner). 105 Windows-only packaging tests skipped on Linux.
-- **RC-14 Real Windows 0.4.8 -> 0.5.0 upgrade** (owner): rebuild, run `roofspan-upgrade.exe diagnose` (expect ready_for_upgrade true, 0.4.8 MSI selected), run RoofSpanSetup-0.5.0.exe, verify data/config/identity/licensing, 5 services incl. RoofSpanUpdateBroker, and a forced-failure rollback on a test machine.
+- **RC-14 Real Windows 0.4.8 -> 0.5.0 upgrade** (owner): rebuild, run `roofspan-upgrade.exe diagnose` (expect previous_msi_ready + service_configuration_ok true); after the upgrade inspect state.json `service_control` (stop order UpdateService -> RelayConnector -> Backend), run RoofSpanSetup-0.5.0.exe, verify data/config/identity/licensing, 5 services incl. RoofSpanUpdateBroker, and a forced-failure rollback on a test machine.
 - **RC-12 Production Windows update-signing key** (administrator): `update_key.py provision-production` offline -> backups -> `approve` -> commit;
   set Authenticode subject/thumbprints in update_policy.json; then a signed production build + signed manifest verified on Windows (BUILD.md "Windows update signing").
 - **RC-13 Development machine one-time setup**: `update_key.py new-dev-key` + `ROOFSPAN_UPDATE_KEY_ENVIRONMENT=Development`, then a non-elevated build on Windows.

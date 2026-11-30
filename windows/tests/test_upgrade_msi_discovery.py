@@ -117,6 +117,9 @@ class FakeWinOps(WinOps):
     def __init__(self, dll):
         self._msi_api = msiapi.Msi(dll)
 
+    def describe_service(self, name):
+        return {"service": name, "installed": name != "RoofSpanUpdateBroker", "status": {"state": "running"}}
+
 
 @pytest.fixture
 def field_machine(tmp_path, monkeypatch):
@@ -310,6 +313,10 @@ class RecordingOps:
         self.calls.append(("msiexec", args[0]))
         return 0
 
+    def stop_service(self, name):
+        self.calls.append(("stop", name))
+        return {"outcome": "stopped"}
+
 
 def _state(tmp_path, **st):
     d = tmp_path / "upgrade"
@@ -421,3 +428,12 @@ def test_unreadable_cache_folder_does_not_hide_valid_candidate(field_machine, mo
         return real(p)
     monkeypatch.setattr(os, "listdir", listdir)
     assert previous_msi.select(ops, prev, None)[0] == field_machine["files"]["0.4.8"]
+
+
+def test_real_uninstall_stops_dependents_first_before_msiexec(tmp_path):
+    root = _state(tmp_path, state="COMPLETE", target_version=build_identity.VERSION)
+    ops = RecordingOps({"product_code": "{NEW}", "version": build_identity.VERSION})
+    assert upgrade_entry.uninstall(ops, root, LOG) == 0
+    stops = [c[1] for c in ops.calls if c[0] == "stop"]
+    assert stops == ["RoofSpanUpdateService", "RoofSpanRelayConnector", "RoofSpanBackend"]
+    assert ops.calls.index(("msiexec", "/x")) > ops.calls.index(("stop", "RoofSpanBackend"))

@@ -6,10 +6,12 @@ from __future__ import annotations
 
 import os
 import subprocess
-import time
 import urllib.request
 
-SERVICES = ("RoofSpanBackend", "RoofSpanRelayConnector", "RoofSpanUpdateService")
+SERVICES = ("RoofSpanBackend", "RoofSpanRelayConnector", "RoofSpanUpdateService")  # START order
+# STOP order: dependents first. RoofSpanRelayConnector has <ServiceDependency Id="RoofSpanBackend"/>; the SCM
+# rejects a stop of RoofSpanBackend while it runs (ERROR_DEPENDENT_SERVICES_RUNNING 1051).
+STOP_ORDER = ("RoofSpanUpdateService", "RoofSpanRelayConnector", "RoofSpanBackend")
 PG_SERVICE = "RoofSpanPostgreSQL"
 BROKER_SERVICE = "RoofSpanUpdateBroker"  # on demand (Manual); must exist, need not run
 REG_KEY = r"SOFTWARE\RoofSpan\Office\Upgrade"
@@ -23,14 +25,20 @@ def _run(args: list, timeout: int = 600) -> subprocess.CompletedProcess:
 
 
 class WinOps:
+    @property
+    def svc(self):
+        from .svcctl import ServiceController
+        if getattr(self, "_svc", None) is None:
+            self._svc = ServiceController()
+        return self._svc
+
     def service_status(self, name: str) -> str | None:
-        import win32service
-        import win32serviceutil
-        try:
-            state = win32serviceutil.QueryServiceStatus(name)[1]
-        except Exception:
+        """'running' / 'stopped' / 'pending'; None ONLY if the service does not exist. A failed query raises."""
+        from .svcctl import RUNNING, STOPPED
+        s = self.svc.status(name)
+        if s is None:
             return None
-        return {win32service.SERVICE_RUNNING: "running", win32service.SERVICE_STOPPED: "stopped"}.get(state, "pending")
+        return {RUNNING: "running", STOPPED: "stopped"}.get(s["state"], "pending")
 
     def service_image_path(self, name: str) -> str | None:
         import winreg
@@ -40,27 +48,22 @@ class WinOps:
         except OSError:
             return None
 
-    def stop_service(self, name: str, timeout: int = 120) -> None:
-        if self.service_status(name) in (None, "stopped"):
-            return
-        _run(["sc.exe", "stop", name])
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            if self.service_status(name) in (None, "stopped"):
-                return
-            time.sleep(2)
-        raise RuntimeError(f"service {name} did not stop")
+    def stop_service(self, name: str, timeout: int = 120) -> dict:
+        """Documented SCM stop with native error evaluation; returns the diagnostic record (raises on failure)."""
+        from .svcctl import _exe_of
+        return self.svc.stop(name, timeout=timeout, expected_exe=_exe_of(self.service_image_path(name) or "") or None)
 
-    def start_service(self, name: str, timeout: int = 180) -> None:
-        if self.service_status(name) == "running":
-            return
-        _run(["sc.exe", "start", name])
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            if self.service_status(name) == "running":
-                return
-            time.sleep(2)
-        raise RuntimeError(f"service {name} did not start")
+    def start_service(self, name: str, timeout: int = 180) -> dict:
+        return self.svc.start(name, timeout=timeout)
+
+    def describe_service(self, name: str) -> dict:
+        return self.svc.describe(name)
+
+    def suspend_failure_actions(self, name: str) -> dict | None:
+        return self.svc.suspend_failure_actions(name)
+
+    def restore_failure_actions(self, name: str, saved: dict) -> str:
+        return self.svc.restore_failure_actions(name, saved)
 
     def msiexec(self, args: list, log_path: str) -> int:
         p = _run(["msiexec.exe"] + args + ["/qn", "/norestart", "/l*v", log_path], timeout=3600)

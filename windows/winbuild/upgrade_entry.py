@@ -100,6 +100,13 @@ def uninstall(ops, data_root: str, log) -> int:
         log.info("uninstall: installed product %s is not %s; nothing removed", product and product["version"],
                  st.get("target_version"))
         return 0
+    from upgrade.winops import STOP_ORDER
+    for name in STOP_ORDER:   # dependents first, so msiexec never meets a running dependent (error 1051)
+        try:
+            rec = ops.stop_service(name)
+            log.info("uninstall: stop %s: %s", name, (rec or {}).get("outcome"))
+        except Exception as e:  # noqa: BLE001 - Windows Installer's own StopServices still runs
+            log.warning("uninstall: stop %s failed (%s); continuing with Windows Installer removal", name, e)
     rc = ops.msiexec(["/x", product["product_code"], "ROOFSPAN_COORDINATED=1"],
                      os.path.join(data_root, "logs", "uninstall-office.log"))
     return 0 if rc in (0, 1605, 3010) else rc
@@ -114,16 +121,38 @@ def _load_state(data_root: str) -> dict:
         return {}
 
 
+def _service_problem(d: dict) -> str | None:
+    if d.get("error"):
+        return d["error"]
+    if not d.get("installed"):
+        return "not installed"
+    for key in ("status", "config", "active_dependents"):
+        if isinstance(d.get(key), dict) and "error" in d[key]:
+            return f"{key} query failed: {d[key]['error']}"
+    cfg = d.get("config") or {}
+    if cfg.get("start_type") == "disabled":
+        return "is disabled (an upgrade could not restart it)"
+    if os.name == "nt" and cfg.get("binary_path"):
+        from upgrade.svcctl import _exe_of
+        exe = _exe_of(cfg["binary_path"])
+        if exe and not os.path.isfile(exe):
+            return f"registered executable is missing: {exe}"
+    return None
+
+
 def diagnose(data_root: str, previous_msi_override: str | None = None, ops=None) -> dict:
     """READ-ONLY: what an upgrade would discover. Writes nothing, needs no elevation, Python or repository."""
     from upgrade import previous_msi
-    from upgrade.winops import UPGRADE_CODE, WinOps
+    from upgrade.winops import BROKER_SERVICE, PG_SERVICE, SERVICES, STOP_ORDER, UPGRADE_CODE, WinOps
     ops = ops or WinOps()
     r = {"tool": "roofspan-upgrade diagnose", "coordinator_version": build_identity.VERSION,
          "coordinator_build_sha": build_identity.BUILD_SHA, "read_only": True, "elevated": is_elevated(),
          "upgrade_code": UPGRADE_CODE, "installed_products": [], "installed_product": None,
          "previous_msi": {"override": previous_msi_override, "selected": None, "candidates": []},
-         "upgrade_state": None, "errors": [], "ready_for_upgrade": False}
+         "upgrade_state": None, "services": [], "errors": [], "previous_msi_ready": False,
+         "service_configuration_ok": False, "ready_for_upgrade": False,
+         "readiness_note": ("read-only: confirms Windows Installer discovery and service configuration only; it "
+                            "cannot prove that a future service shutdown or the upgrade itself will succeed")}
     try:
         r["installed_products"] = ops.installed_products()
     except Exception as e:  # noqa: BLE001
@@ -153,7 +182,27 @@ def diagnose(data_root: str, previous_msi_override: str | None = None, ops=None)
         r["upgrade_state"] = "none"
     except (OSError, ValueError) as e:
         r["upgrade_state"] = f"not readable ({type(e).__name__}; run from an Administrator PowerShell to include it)"
-    r["ready_for_upgrade"] = bool(r["installed_product"] and r["previous_msi"]["selected"])
+    r["previous_msi_ready"] = bool(r["installed_product"] and r["previous_msi"]["selected"])
+    r["service_stop_order"], r["service_start_order"] = list(STOP_ORDER), list(SERVICES)
+    for name in (PG_SERVICE,) + tuple(SERVICES) + (BROKER_SERVICE,):
+        try:
+            r["services"].append(ops.describe_service(name))
+        except Exception as e:  # noqa: BLE001
+            r["services"].append({"service": name, "error": str(e)[:300]})
+    by = {d["service"]: d for d in r["services"]}
+    svc_ok = True
+    for name in (PG_SERVICE,) + tuple(SERVICES):
+        problem = _service_problem(by[name])
+        if problem:
+            svc_ok = False
+            r["errors"].append(f"service {name}: {problem}")
+    broker = by[BROKER_SERVICE]
+    if broker.get("error") or "error" in (broker.get("status") or {}):
+        r["notes"] = [f"{BROKER_SERVICE} could not be queried: {broker.get('error') or broker['status']['error']}"]
+    elif not broker.get("installed"):
+        r["notes"] = [f"{BROKER_SERVICE} is not installed (expected before 0.5.0); the upgrade installs it"]
+    r["service_configuration_ok"] = svc_ok
+    r["ready_for_upgrade"] = r["previous_msi_ready"] and svc_ok
     return r
 
 

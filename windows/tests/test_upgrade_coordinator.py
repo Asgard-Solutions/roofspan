@@ -85,6 +85,14 @@ def _snapshot():
     return rev, rows, tables
 
 
+# Installed dependencies (RoofSpan.wxs; confirmed on the 0.4.8 machine with `sc qc` / `sc enumdepend`).
+DEPENDS_ON = {"RoofSpanBackend": ("RoofSpanPostgreSQL",), "RoofSpanRelayConnector": ("RoofSpanBackend",)}
+
+
+def _msi_calls(ops):
+    return [x for x in ops.calls if isinstance(x, list)]
+
+
 class FakeOps:
     def __init__(self, root: Path, fail: dict):
         self.root, self.fail = root, fail
@@ -104,10 +112,32 @@ class FakeOps:
         return f'"{self.bindir}/pg_ctl.exe" runservice -N "{n}" -D "C:\\data"'
 
     def stop_service(self, n):
+        self.calls.append(("stop", n))
+        if self.fail.get("stop") == n:
+            from upgrade.svcctl import ServiceControlError
+            raise ServiceControlError(n, "stop", None, "still stop_pending after 120s", {"service": n, "outcome": "timeout"})
+        running_dependents = [d for d, parents in DEPENDS_ON.items() if n in parents and self.services.get(d) == "running"]
+        if running_dependents:   # real SCM rule: refused, nothing stops
+            from upgrade.svcctl import ERROR_DEPENDENT_SERVICES_RUNNING, ServiceControlError
+            raise ServiceControlError(n, "stop", ERROR_DEPENDENT_SERVICES_RUNNING, f"stop {', '.join(running_dependents)} first")
         if n in self.services:
             self.services[n] = "stopped"
+        return {"service": n, "requested": "stop", "outcome": "stopped"}
+
+    def suspend_failure_actions(self, n):
+        self.calls.append(("suspend", n))
+        return {"ResetPeriod": 86400, "Actions": [[1, 10000]] * 3}
+
+    def restore_failure_actions(self, n, saved):
+        self.calls.append(("restore", n))
+        return "restored"
 
     def start_service(self, n):
+        self.calls.append(("start", n))
+        for parent in DEPENDS_ON.get(n, ()):   # the SCM starts dependencies first (as installed)
+            if self.services.get(parent) != "running":
+                self.calls.append(("auto-start", parent))
+                self.services[parent] = "running"
         self.services[n] = "running"
         if n == "RoofSpanBackend":
             log = self.root / "data" / "logs" / "backend-service.log"
@@ -267,7 +297,7 @@ def test_unverifiable_backup_stops_before_install_or_migration(env, tmp_path):
     c, ops, data, _ = env(backup_corrupt=True)
     before = _snapshot()
     assert c.run(str(tmp_path / "new.msi"), NEW) == "ROLLED_BACK"
-    assert ops.calls == [] and _snapshot() == before and ops.installed["version"] == PREV
+    assert _msi_calls(ops) == [] and _snapshot() == before and ops.installed["version"] == PREV
     st = json.loads((data / "upgrade" / "state.json").read_text())
     assert "not fully readable" in st["error"] or "does not contain every row" in st["error"]
     assert "INSTALLING" not in [h["state"] for h in st["history"]]
@@ -275,7 +305,7 @@ def test_unverifiable_backup_stops_before_install_or_migration(env, tmp_path):
 
 def test_insufficient_disk_space_stops_in_preflight(env, tmp_path):
     c, ops, _, _ = env(free=1)
-    assert c.run(str(tmp_path / "new.msi"), NEW) == "ROLLED_BACK" and ops.calls == []
+    assert c.run(str(tmp_path / "new.msi"), NEW) == "ROLLED_BACK" and _msi_calls(ops) == []
 
 
 def test_failed_health_check_triggers_recovery(env, tmp_path):
@@ -313,3 +343,116 @@ def test_successful_upgrade_checks_update_broker(env, tmp_path):
     c, ops, data, cfg = env()
     assert c.run(str(tmp_path / "new.msi"), NEW) == "COMPLETE"
     assert c.st["health_new"]["update_broker"] == "registered"
+
+
+
+def test_services_stop_dependents_first_and_recovery_actions_restored(env, tmp_path):
+    c, ops, data, cfg = env()
+    assert c.run(str(tmp_path / "new.msi"), NEW) == "COMPLETE"
+    stops = [x[1] for x in ops.calls if isinstance(x, tuple) and x[0] == "stop"][:3]
+    assert stops == ["RoofSpanUpdateService", "RoofSpanRelayConnector", "RoofSpanBackend"]
+    first_stop = ops.calls.index(("stop", "RoofSpanUpdateService"))
+    assert all(ops.calls.index(("suspend", s)) < first_stop for s in ("RoofSpanBackend", "RoofSpanRelayConnector", "RoofSpanUpdateService"))
+    assert ("restore", "RoofSpanBackend") in ops.calls and len(c.st["service_control"]) >= 6
+    assert ops.services["RoofSpanPostgreSQL"] == "running"
+
+
+def test_backend_stop_timeout_aborts_before_any_change(env, tmp_path):
+    c, ops, data, cfg = env(stop="RoofSpanBackend")
+    before = _snapshot()
+    assert c.run(str(tmp_path / "new.msi"), NEW) == "ROLLED_BACK"
+    assert "RoofSpanBackend" in c.st["error"] and "stop_pending" in c.st["error"]
+    assert not any(isinstance(x, list) and x[:1] == ["/i"] for x in ops.calls)        # no MSI install
+    assert c.st.get("migrated") is None and _snapshot() == before
+    assert c.st["service_control"][-1].get("error") or any(r.get("error") for r in c.st["service_control"])
+    assert all(ops.services[s] == "running" for s in ("RoofSpanBackend", "RoofSpanRelayConnector", "RoofSpanUpdateService"))
+    assert ("restore", "RoofSpanBackend") in ops.calls
+
+
+# ---- iteration 149 review: coordinator service-control failure paths ----
+from upgrade.svcctl import ERROR_ACCESS_DENIED, ServiceControlError  # noqa: E402
+
+
+def _installs(ops):
+    return [x for x in ops.calls if isinstance(x, list) and x[:1] == ["/i"]]
+
+
+# First stop (UpdateService) access denied -> nothing changed, previous services healthy, ROLLED_BACK
+def test_first_stop_access_denied_rolls_back_without_install(env, tmp_path):
+    c, ops, data, cfg = env()
+    orig = ops.stop_service
+
+    def stop(n):
+        if n == "RoofSpanUpdateService":
+            ops.calls.append(("stop", n))
+            raise ServiceControlError(n, "stop request", ERROR_ACCESS_DENIED, record={"service": n, "control_result": "error 5"})
+        return orig(n)
+    ops.stop_service = stop
+    before = _snapshot()
+    assert c.run(str(tmp_path / "new.msi"), NEW) == "ROLLED_BACK"
+    assert "Windows error 5" in c.st["error"] and _installs(ops) == [] and _snapshot() == before
+    rec = c.st["service_control"][0]
+    assert rec["service"] == "RoofSpanUpdateService" and rec["control_result"] == "error 5" and "error" in rec
+    assert ("stop", "RoofSpanBackend") not in ops.calls          # never reached the backend
+    assert not any("--migrate" in str(x) for x in ops.calls)
+    assert c.st["failure_actions_restore"] == {s: "restored" for s in
+                                               ("RoofSpanBackend", "RoofSpanRelayConnector", "RoofSpanUpdateService")}
+    assert ops.services["RoofSpanPostgreSQL"] == "running"
+
+
+# Suspension failure is best-effort (warning) and the upgrade proceeds
+def test_suspend_failure_is_warning_only(env, tmp_path):
+    c, ops, data, cfg = env()
+
+    def bad(n):
+        raise ServiceControlError(n, "suspend recovery actions", ERROR_ACCESS_DENIED)
+    ops.suspend_failure_actions = bad
+    assert c.run(str(tmp_path / "new.msi"), NEW) == "COMPLETE"
+    assert len(c.st["warnings"]) == 3 and c.st.get("failure_actions") == {}
+
+
+# Stop failed AND previous services cannot be restarted -> FAILED, recovery_error recorded, actions restored
+def test_stop_failure_and_restart_failure_is_failed(env, tmp_path):
+    c, ops, data, cfg = env(stop="RoofSpanBackend")
+    orig = ops.start_service
+
+    def start(n):
+        if n == "RoofSpanRelayConnector":
+            raise ServiceControlError(n, "start request", 1058)
+        return orig(n)
+    ops.start_service = start
+    assert c.run(str(tmp_path / "new.msi"), NEW) == "FAILED"
+    assert "RoofSpanBackend" in c.st["error"] and "1058" in c.st["recovery_error"]
+    assert _installs(ops) == [] and "failure_actions_restore" in c.st
+
+
+# Recovery after install uses STOP_ORDER (dependents first)
+def test_recovery_after_install_stops_dependents_first(env, tmp_path):
+    c, ops, data, cfg = env(migration=True)
+    assert c.run(str(tmp_path / "new.msi"), NEW) == "ROLLED_BACK"
+    stops = [x[1] for x in ops.calls if isinstance(x, tuple) and x[0] == "stop"]
+    assert stops[3:6] == ["RoofSpanUpdateService", "RoofSpanRelayConnector", "RoofSpanBackend"]
+    assert ops.installed["version"] == PREV
+
+
+
+def test_old_backend_first_order_is_refused_by_the_dependency_model(env, tmp_path, monkeypatch):
+    """Regression for the field failure: with the 0.4.8-era order the strict fake refuses with 1051 and the
+    upgrade aborts before any change (Relay Connector kept running, exactly as the field log showed)."""
+    import upgrade.coordinator as co
+    monkeypatch.setattr(co, "STOP_ORDER", ("RoofSpanBackend", "RoofSpanRelayConnector", "RoofSpanUpdateService"))
+    c, ops, data, cfg = env()
+    before = _snapshot()
+    assert c.run(str(tmp_path / "new.msi"), NEW) == "ROLLED_BACK"
+    assert "1051" in c.st["error"] and "RoofSpanRelayConnector" in c.st["error"]
+    assert _msi_calls(ops) == [] and _snapshot() == before
+    assert all(ops.services[s] == "running" for s in ("RoofSpanBackend", "RoofSpanRelayConnector", "RoofSpanUpdateService"))
+
+
+def test_no_backend_start_without_postgresql_and_no_relay_without_backend(env, tmp_path):
+    c, ops, data, cfg = env()
+    assert c.run(str(tmp_path / "new.msi"), NEW) == "COMPLETE"
+    assert not [x for x in ops.calls if isinstance(x, tuple) and x[0] == "auto-start"]   # order alone satisfied deps
+    starts = [x[1] for x in ops.calls if isinstance(x, tuple) and x[0] == "start"]
+    after_install = starts[starts.index("RoofSpanBackend"):]
+    assert after_install.index("RoofSpanBackend") < after_install.index("RoofSpanRelayConnector")

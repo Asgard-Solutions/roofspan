@@ -85,7 +85,10 @@ class BackendWorker:
         # configuration; use_colors=False keeps the no-console SCM path safe.
         config = uvicorn.Config("server:app", host="127.0.0.1", port=8001,
                                 log_level="info", loop="asyncio", lifespan="on",
-                                use_colors=False, log_config=None)
+                                use_colors=False, log_config=None,
+                                # Bounded graceful shutdown: long-lived connections (Office UI, relay) cannot
+                                # hold SERVICE_STOP_PENDING open; SCM stop must finish well inside 120 s.
+                                timeout_graceful_shutdown=10)
         self._server = uvicorn.Server(config)
 
         def _run():
