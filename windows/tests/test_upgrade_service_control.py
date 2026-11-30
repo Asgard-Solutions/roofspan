@@ -474,11 +474,11 @@ def test_upgrade_folders_get_admin_owner_and_protected_dacl_not_icacls_grant():
     assert '_run(["icacls"' not in body
     assert 'PROTECTED_SDDL = "D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"' in src
     co = (WINDOWS / "upgrade" / "coordinator.py").read_text()
-    assert 'protect_directory(os.path.join(self.data_root, "upgrade"))' in co and "os.remove(persistent)" in co
+    assert "def _secure_state_dirs" in co and "self.ops.protect_directory(path)" in co and "os.remove(persistent)" in co
     assert "owner_trusted(self.store.path)" in co
 
 
 def test_terminate_enables_sedebug_only_around_the_call():
     src = (WINDOWS / "upgrade" / "svcctl.py").read_text()
     body = src[src.index("    def terminate(self, pid: int)"):src.index("    def _terminate(self, pid: int)")]
-    assert "SE_DEBUG_NAME" in body and "finally:" in body and "[(luid, 0)]" in body
+    assert "SE_DEBUG_NAME" in body and "finally:" in body and "AdjustTokenPrivileges(tok, False, prev)" in body and "1300" in body

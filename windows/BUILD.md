@@ -376,7 +376,23 @@ start time. This fixture is not a release artifact; consult the CI result for th
   - **Start order:** Backend, then RelayConnector, then UpdateService. PostgreSQL keeps running for the backup. The update broker (on demand) is not stopped, and it can be absent on 0.4.x.
   - **Each control is checked.** The stop or start request's Windows result is evaluated, the wait is bounded (stop 120 s, start 180 s), and the state, checkpoint, wait hint and process ID are recorded. Each record goes into `state.json` → `service_control`. A failed status query is never treated as "stopped".
   - **No automatic restarts mid-upgrade.** Restart-on-failure is turned off while the upgrade runs and restored afterwards; the newly installed MSI configuration is not overwritten. A service that comes back with a new process ID is reported as restarted unexpectedly.
-  - **Lingering process:** if a service process stays in memory after reporting STOPPED, it is ended only when all of these hold: it is the same process ID, the image is the service's own registered executable, and the service has already reported STOPPED. PostgreSQL is never touched, and the backup is taken after this point.
+  - **Process exit check:** after STOPPED, the coordinator confirms the service's process has exited by taking a Toolhelp process snapshot (`CreateToolhelp32Snapshot`), which needs no access to the process.
+    - The old check opened the `NT SERVICE\RoofSpanBackend` process directly. Windows denies an elevated administrator that access, the check failed instantly, and it reported "still running". That was the field error with build `6609eb7`.
+    - The process counts as exited if its ID is gone or now belongs to another executable.
+  - **Lingering process:** if, after a bounded 30 s wait, the same process ID still runs the service's own executable as a child of `services.exe`, it is ended. `SeDebugPrivilege` is enabled only for that single call. PostgreSQL is never touched, and the backup is taken after this point.
+  - **Service preflight (read-only, before anything is stopped):**
+    - the process snapshot works;
+    - every application service can be queried;
+    - each running service's process is visible in the snapshot;
+    - running dependents match the stop order, and no other running service depends on a RoofSpan service.
+
+    The same check is part of `diagnose`.
+  - **Protected folders:** `C:\ProgramData\RoofSpan\upgrade` (state and the boot-recovery executable) and `upgrade-backups` are owned by Administrators, with a protected DACL that only SYSTEM and Administrators can access. A boot resume refuses a `state.json` that is not owned by SYSTEM or Administrators.
+  - **Installer checks:**
+    - The new MSI's ProductVersion and UpgradeCode are checked in preflight.
+    - `msiexec` exit 1618 (another installation in progress) is retried.
+    - Exit 3010 is passed back to Burn as "reboot required".
+    - Rollback reinstalls 0.4.8 from the original cached MSI when it is byte-identical to the backup copy, with `ROOFSPAN_COORDINATED=1`.
   - **If any stop fails:** the MSI is not installed, migrations do not run, the previous services are started again and checked, and the state is `ROLLED_BACK`, with the native error kept.
 - **Read-only diagnostic (customer machines; no Python, Git, repository or D: drive):**
   ```powershell

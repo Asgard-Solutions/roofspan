@@ -185,11 +185,14 @@ class PyWin32Scm:
         tok = win32security.OpenProcessToken(win32api.GetCurrentProcess(),
                                              win32security.TOKEN_ADJUST_PRIVILEGES | win32security.TOKEN_QUERY)
         luid = win32security.LookupPrivilegeValue(None, win32security.SE_DEBUG_NAME)
-        win32security.AdjustTokenPrivileges(tok, False, [(luid, win32security.SE_PRIVILEGE_ENABLED)])
+        prev = win32security.AdjustTokenPrivileges(tok, False, [(luid, win32security.SE_PRIVILEGE_ENABLED)])
+        if win32api.GetLastError() == 1300:   # ERROR_NOT_ALL_ASSIGNED
+            win32api.CloseHandle(tok)
+            raise Win32Failure(1300, "AdjustTokenPrivileges(SeDebugPrivilege)")
         try:
             self._terminate(pid)
         finally:
-            win32security.AdjustTokenPrivileges(tok, False, [(luid, 0)])
+            win32security.AdjustTokenPrivileges(tok, False, prev)   # restore the previous state exactly
             win32api.CloseHandle(tok)
 
     def _terminate(self, pid: int) -> None:

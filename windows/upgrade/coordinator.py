@@ -53,7 +53,6 @@ def _now() -> str:
 class StateStore:
     def __init__(self, root: str):
         self.root = root
-        os.makedirs(root, exist_ok=True)
         self.path = os.path.join(root, "state.json")
         self.journal = os.path.join(root, "journal.log")
 
@@ -66,8 +65,11 @@ class StateStore:
 
     def save(self, st: dict, note: str = "") -> None:
         st["updated_utc"] = _now()
+        os.makedirs(self.root, exist_ok=True)
         tmp = self.path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
+        if os.path.lexists(tmp):
+            os.remove(tmp)   # never reuse a pre-existing (possibly planted, user-writable) temp file
+        with open(tmp, "x", encoding="utf-8") as f:
             json.dump(st, f, indent=2, sort_keys=True)
             f.flush()
             os.fsync(f.fileno())
@@ -198,7 +200,54 @@ class Coordinator:
         return Pg(conn, c["bin_dir"], self.st.get("backup_dir") or os.path.join(self.data_root, "upgrade"), self.log)
 
     # -- entry points ------------------------------------------------------------------------------------
+    def _untrusted_tree(self, path: str) -> str | None:
+        """Why `path` (or anything under it) must not be trusted, or None. Links/junctions are never followed."""
+        for root, dirs, files in os.walk(path, followlinks=False):
+            for p in [root] + [os.path.join(root, n) for n in dirs + files]:
+                st = os.lstat(p)
+                if os.path.islink(p) or getattr(st, "st_file_attributes", 0) & 0x400:   # FILE_ATTRIBUTE_REPARSE_POINT
+                    return f"{p} is a link or junction"
+                if not os.path.isdir(p) and st.st_nlink > 1:
+                    return f"{p} is hard-linked"
+                if not self.ops.owner_trusted(p):
+                    return f"{p} is not owned by SYSTEM/Administrators"
+        return None
+
+    def _secure_state_dirs(self) -> None:
+        """Before reading or writing any state: quarantine anything a standard user could have planted, then
+        (re)protect. Runs first in run() and resume() so no state is read from, or written into, an untrusted tree."""
+        for name in ("upgrade", "upgrade-backups"):
+            path = os.path.join(self.data_root, name)
+            if os.path.lexists(path):
+                why = self._untrusted_tree(path)
+                if why:
+                    aside = f"{path}.untrusted-{_dt.datetime.now(_dt.timezone.utc).strftime('%Y%m%d%H%M%S')}"
+                    self.log.warning("upgrade: %s; moving %s aside to %s and not using it", why, path, aside)
+                    os.rename(path, aside)   # renames the link/junction itself, never its target
+            os.makedirs(path, exist_ok=True)
+            self.ops.protect_directory(path)
+
+    def _state_paths_ok(self, st: dict) -> str | None:
+        """Every path a recovery acts on must be one this coordinator would itself have chosen."""
+        def under(p, base):
+            p, base = os.path.normcase(os.path.abspath(p)), os.path.normcase(os.path.abspath(base))
+            return p.startswith(base + os.sep)
+        bdir = st.get("backup_dir")
+        if bdir and os.path.normcase(os.path.abspath(bdir)) != os.path.normcase(os.path.abspath(
+                os.path.join(self.data_root, "upgrade-backups", str(st.get("attempt_id"))))):
+            return f"backup_dir {bdir} is not this attempt's backup folder"
+        allowed = {os.path.normcase(os.path.abspath(self.config_path))}
+        for f in st.get("files") or []:
+            if not ((os.path.normcase(os.path.abspath(f["path"])) in allowed or under(f["path"], self.identity_dir))
+                    and bdir and under(f["backup"], bdir)):
+                return f"file entry {f.get('path')} is outside the RoofSpan configuration/identity folders"
+        prev = st.get("previous") or {}
+        if prev.get("msi") and not (bdir and under(prev["msi"], bdir)):
+            return f"previous MSI {prev['msi']} is outside the backup folder"
+        return None
+
     def run(self, new_msi: str, target_version: str, previous_msi: str | None = None) -> str:
+        self._secure_state_dirs()
         prior = self.store.load()
         if prior and prior["state"] not in TERMINAL:
             self.log.info("upgrade: recovering interrupted attempt %s before starting", prior["attempt_id"])
@@ -242,12 +291,17 @@ class Coordinator:
         return self.st["state"]
 
     def resume(self) -> str:
+        self._secure_state_dirs()
         st = self.store.load()
         if not st or st["state"] in TERMINAL:
             return st["state"] if st else "NONE"
         if not self.ops.owner_trusted(self.store.path):
             # This runs as SYSTEM at boot: never act on a state file a standard user could have planted.
             self.log.error("upgrade state %s is not owned by SYSTEM/Administrators; refusing to act on it", self.store.path)
+            return "UNTRUSTED"
+        bad = self._state_paths_ok(st)
+        if bad:
+            self.log.error("upgrade state %s refused: %s", self.store.path, bad)
             return "UNTRUSTED"
         self.st = st
         self.log.info("upgrade %s: resuming from %s (recovery only)", st["attempt_id"], st["state"])
@@ -278,8 +332,6 @@ class Coordinator:
         superuser = os.path.isfile(os.path.join(self.identity_dir, "pg_super.bin"))
         self.st["pg"] = {"bin_dir": bin_dir, "host": url["host"], "port": url["port"], "superuser": superuser,
                          "business_db": url["dbname"]}
-        self.ops.protect_directory(os.path.join(self.data_root, "upgrade"))   # state.json + bin (run by SYSTEM)
-        self.ops.protect_directory(os.path.join(self.data_root, "upgrade-backups"))
         self.st["backup_dir"] = os.path.join(self.data_root, "upgrade-backups", self.st["attempt_id"])
         self.ops.protect_directory(self.st["backup_dir"])
         # Prove every native primitive the service shutdown relies on works BEFORE anything is stopped.
@@ -473,7 +525,7 @@ class Coordinator:
             if self.ops.service_status(BROKER_SERVICE) is None:
                 raise UpgradeError(f"{BROKER_SERVICE} is not registered (on-demand update broker)")
             checks["update_broker"] = "registered"
-        if (self.st.get("services_before") or {}).get("RoofSpanRelayConnector") not in ("stopped", "not_installed") or new:
+        if (self.st.get("services_before") or {}).get("RoofSpanRelayConnector") == "running" or new:
             self._svc("start", "RoofSpanRelayConnector")
         time.sleep(15)
         if self.ops.service_status("RoofSpanRelayConnector") != "running":
@@ -543,7 +595,10 @@ class Coordinator:
                 # Prefer the original cached package (keeps Windows Installer's registered source for later
                 # repairs) when it is byte-identical to the verified copy; else the verified copy.
                 src = prev.get("msi_source")
-                source = src if src and os.path.isfile(src) and sha256_file(src) == prev.get("msi_sha256") else prev["msi"]
+                pd = os.environ.get("ProgramData")   # only the admin-only Package Cache is trusted as a source
+                cache = os.path.normcase(os.path.join(pd, "Package Cache")) if pd else None
+                source = src if src and cache and os.path.normcase(os.path.abspath(src)).startswith(cache + os.sep) \
+                    and os.path.isfile(src) and sha256_file(src) == prev.get("msi_sha256") else prev["msi"]
                 self.st["reinstall_source"] = source
                 rc = self.ops.msiexec(["/i", source, "ROOFSPAN_COORDINATED=1"],
                                       os.path.join(self.st["backup_dir"], "reinstall-previous.log"))

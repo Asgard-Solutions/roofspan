@@ -101,7 +101,7 @@ class FakeOps:
         self.installed = {"product_code": "{PREV}", "version": PREV}
         self.calls, self.tasks = [], set()
         self.bindir = Path(shutil.which("pg_dump")).parent   # the real tools (with their DLLs on Windows)
-        self.prev_msi = root / "cache" / "RoofSpanOffice-0.4.8.msi"
+        self.prev_msi = root / "Package Cache" / "RoofSpanOffice-0.4.8.msi"
         self.prev_msi.parent.mkdir()
         self.prev_msi.write_bytes(b"previous msi with cab")
 
@@ -499,7 +499,9 @@ def test_new_msi_with_wrong_version_is_rejected_before_any_stop(env, tmp_path):
 def test_resume_refuses_a_state_file_not_owned_by_system_or_administrators(env, tmp_path):
     c, ops, data, cfg = env(untrusted_state=True)
     c.store.save({"attempt_id": "planted", "state": "RESTORING", "target_version": NEW}, "planted")
-    assert c.resume() == "UNTRUSTED" and _msi_calls(ops) == []
+    # the untrusted tree is quarantined before anything is read, so there is nothing to resume
+    assert c.resume() == "NONE" and _msi_calls(ops) == []
+    assert any(n.startswith("upgrade.untrusted-") for n in os.listdir(data))
 
 
 def test_1618_is_retried_and_3010_is_recorded(env, tmp_path, monkeypatch):
@@ -587,8 +589,9 @@ def test_missing_new_msi_is_rejected_in_preflight_before_any_service_stop(env, t
     assert "new installer package is missing" in st["error"]
 
 
-def test_rollback_reinstalls_from_the_original_cached_msi_when_identical(env, tmp_path):
+def test_rollback_reinstalls_from_the_original_cached_msi_when_identical(env, tmp_path, monkeypatch):
     c, ops, data, cfg = env(health=True)
+    monkeypatch.setenv("ProgramData", str(ops.prev_msi.parent.parent))
     assert c.run(str(tmp_path / "new.msi"), NEW) == "ROLLED_BACK"
     assert c.st["reinstall_source"] == str(ops.prev_msi)
 
@@ -602,3 +605,10 @@ def test_rollback_uses_the_verified_copy_when_the_cache_changed(env, tmp_path, m
     monkeypatch.setattr(c, "_install", install)
     assert c.run(str(tmp_path / "new.msi"), NEW) == "ROLLED_BACK"
     assert c.st["reinstall_source"].endswith("previous.msi")
+
+
+def test_rollback_never_reinstalls_from_a_source_outside_the_package_cache(env, tmp_path, monkeypatch):
+    c, ops, data, cfg = env(health=True)
+    monkeypatch.setenv("ProgramData", str(tmp_path / "elsewhere"))
+    assert c.run(str(tmp_path / "new.msi"), NEW) == "ROLLED_BACK"
+    assert c.st["reinstall_source"] == c.st["previous"]["msi"]
