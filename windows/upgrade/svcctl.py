@@ -178,6 +178,21 @@ class PyWin32Scm:
             k.CloseHandle(h)
 
     def terminate(self, pid: int) -> None:
+        """A NT SERVICE\* process's DACL does not grant Administrators PROCESS_TERMINATE; SeDebugPrivilege
+        (held, disabled, by elevated admins) is enabled only for this one call and disabled again."""
+        import win32api
+        import win32security
+        tok = win32security.OpenProcessToken(win32api.GetCurrentProcess(),
+                                             win32security.TOKEN_ADJUST_PRIVILEGES | win32security.TOKEN_QUERY)
+        luid = win32security.LookupPrivilegeValue(None, win32security.SE_DEBUG_NAME)
+        win32security.AdjustTokenPrivileges(tok, False, [(luid, win32security.SE_PRIVILEGE_ENABLED)])
+        try:
+            self._terminate(pid)
+        finally:
+            win32security.AdjustTokenPrivileges(tok, False, [(luid, 0)])
+            win32api.CloseHandle(tok)
+
+    def _terminate(self, pid: int) -> None:
         import ctypes
         k = self._k32()
         h = k.OpenProcess(0x0001, False, pid)  # PROCESS_TERMINATE

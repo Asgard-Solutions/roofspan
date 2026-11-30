@@ -18,6 +18,7 @@ BROKER_SERVICE = "RoofSpanUpdateBroker"  # on demand (Manual); must exist, need 
 REG_KEY = r"SOFTWARE\RoofSpan\Office\Upgrade"
 TASK_NAME = r"RoofSpan\UpgradeRecovery"
 UPGRADE_CODE = "{2B4DB236-63E2-4924-BC45-26B2EDE6D96F}"  # constants.wxi RoofSpanUpgradeCode
+PROTECTED_SDDL = "D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
 PRODUCT_PROPS = ("InstallSource", "PackageName", "LastUsedSource", "LocalPackage", "ProductName")
 
 
@@ -83,8 +84,9 @@ class WinOps:
             problems += [f"{name}: {e}" for e in errs]
             st, cfg = d.get("status") or {}, d.get("config") or {}
             out["services"][name] = {"state": st.get("state"), "pid": st.get("pid"), "start_type": cfg.get("start_type")}
-            for dep in d.get("active_dependents") or []:
-                if isinstance(d.get("active_dependents"), list) and position.get(dep, -1) > position.get(name, -1):
+            deps = d.get("active_dependents") if isinstance(d.get("active_dependents"), list) else []
+            for dep in deps:
+                if position.get(dep, -1) > position.get(name, -1):
                     problems.append(f"{name}: running dependent {dep} would be stopped after it (stop order is wrong)")
                 elif dep not in position:
                     problems.append(f"{name}: non-RoofSpan service {dep} depends on it and is running")
@@ -183,11 +185,24 @@ class WinOps:
         return shutil.disk_usage(path).free
 
     def protect_directory(self, path: str) -> None:
-        """SYSTEM + Administrators only; inheritance removed (ordinary local users excluded)."""
+        """Owner Administrators + protected DACL SYSTEM/Administrators full control, propagated to existing
+        children. Replaces the old `icacls /grant:r`, which kept a planted owner and its explicit ACEs
+        (C:\ProgramData\RoofSpan inherits ProgramData's 'Users may create, CREATOR OWNER full control')."""
+        import win32security
         os.makedirs(path, exist_ok=True)
-        p = _run(["icacls", path, "/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F"])
-        if p.returncode != 0:
-            raise RuntimeError(f"could not protect {path} (icacls exit {p.returncode})")
+        sd = win32security.ConvertStringSecurityDescriptorToSecurityDescriptor(
+            PROTECTED_SDDL, win32security.SDDL_REVISION_1)
+        info = (win32security.OWNER_SECURITY_INFORMATION | win32security.DACL_SECURITY_INFORMATION
+                | win32security.PROTECTED_DACL_SECURITY_INFORMATION)
+        win32security.SetNamedSecurityInfo(path, win32security.SE_FILE_OBJECT, info,
+                                           win32security.ConvertStringSidToSid("S-1-5-32-544"), None,
+                                           sd.GetSecurityDescriptorDacl(), None)
+
+    def owner_trusted(self, path: str) -> bool:
+        """True when SYSTEM or Administrators own `path` (anything a standard user created is refused)."""
+        import win32security
+        sd = win32security.GetNamedSecurityInfo(path, win32security.SE_FILE_OBJECT, win32security.OWNER_SECURITY_INFORMATION)
+        return win32security.ConvertSidToStringSid(sd.GetSecurityDescriptorOwner()) in ("S-1-5-18", "S-1-5-32-544")
 
     def file_sddl(self, path: str) -> str:
         import win32security
@@ -224,8 +239,11 @@ class WinOps:
             winreg.SetValueEx(k, "CoordinatedVersion", 0, winreg.REG_SZ, version)
 
     def http_get(self, url: str, timeout: int = 10) -> tuple[int, str]:
+        # Loopback health checks must never go through the user's/WinINET proxy (urllib reads it from the
+        # registry on Windows and does not bypass 127.0.0.1 unless ProxyOverride lists it).
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         try:
-            with urllib.request.urlopen(url, timeout=timeout) as r:
+            with opener.open(url, timeout=timeout) as r:
                 return r.status, r.read(200000).decode("utf-8", "replace")
         except Exception as e:
             return getattr(e, "code", 0) or 0, ""

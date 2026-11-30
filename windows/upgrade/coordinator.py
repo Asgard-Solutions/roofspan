@@ -32,7 +32,7 @@ from .pgops import (
     sha256_file,
 )
 from . import previous_msi
-from .winops import BROKER_SERVICE, PG_SERVICE, SERVICES, STOP_ORDER
+from .winops import BROKER_SERVICE, PG_SERVICE, SERVICES, STOP_ORDER, UPGRADE_CODE
 
 STATES = ("PREFLIGHT", "BACKING_UP", "BACKUP_VERIFIED", "SERVICES_STOPPED", "INSTALLING", "MIGRATING",
           "STARTING", "HEALTH_CHECKING", "COMPLETE", "RESTORING", "ROLLED_BACK", "FAILED")
@@ -127,6 +127,7 @@ class Coordinator:
             raise
         self._note_before(op, name, rec)
         self.st.setdefault("service_control", []).append(rec)
+        self.store.save(self.st, f"{op} {name}: {rec.get('outcome')}")
         self.log.info("service %s %s: %s (initial %s, %ss)", op, name, rec.get("outcome"), rec.get("initial"), rec.get("elapsed_s"))
         return rec
 
@@ -153,12 +154,15 @@ class Coordinator:
             before = "not_installed" if rec.get("outcome") == "not_installed" else rec.get("initial")
             self.st.setdefault("services_before", {}).setdefault(name, before)
 
-    def _start_app_services(self, only_previously_running: bool = False) -> None:
+    def _start_app_services(self, only_previously_running: bool = False, only_stopped_by_us: bool = False) -> None:
         """New version: start all. Restoring the previous version: start what was running before the
-        upgrade (a service the owner had stopped is left stopped; unknown -> start)."""
+        upgrade (a service the owner had stopped is left stopped; unknown -> start). Before any change:
+        start only what this attempt itself stopped (never touch a service it did not stop)."""
         before = self.st.get("services_before") or {}
         for name in SERVICES:
-            if only_previously_running and before.get(name) in ("stopped", "not_installed"):
+            if only_stopped_by_us and name not in before:
+                continue
+            if (only_previously_running or only_stopped_by_us) and before.get(name) in ("stopped", "not_installed"):
                 self.log.info("service %s was %s before the upgrade; leaving it so", name, before[name])
                 continue
             self._svc("start", name)
@@ -241,6 +245,10 @@ class Coordinator:
         st = self.store.load()
         if not st or st["state"] in TERMINAL:
             return st["state"] if st else "NONE"
+        if not self.ops.owner_trusted(self.store.path):
+            # This runs as SYSTEM at boot: never act on a state file a standard user could have planted.
+            self.log.error("upgrade state %s is not owned by SYSTEM/Administrators; refusing to act on it", self.store.path)
+            return "UNTRUSTED"
         self.st = st
         self.log.info("upgrade %s: resuming from %s (recovery only)", st["attempt_id"], st["state"])
         if st["state"] in PRE_CHANGE:
@@ -251,6 +259,13 @@ class Coordinator:
 
     # -- PREFLIGHT ---------------------------------------------------------------------------------------
     def _preflight(self, previous_msi: str | None) -> None:
+        if not os.path.isfile(self.st["new_msi"]):   # otherwise found only at INSTALLING, after stop + backup
+            raise UpgradeError(f"the new installer package is missing: {self.st['new_msi']}")
+        new_props = self.ops.msi_properties(self.st["new_msi"])
+        if new_props.get("ProductVersion") != self.st["target_version"] or \
+                str(new_props.get("UpgradeCode", "")).upper() != UPGRADE_CODE:
+            raise UpgradeError(f"the new installer package is not RoofSpan Office {self.st['target_version']} "
+                               f"(ProductVersion {new_props.get('ProductVersion')}, UpgradeCode {new_props.get('UpgradeCode')})")
         if self.ops.service_status(PG_SERVICE) is None:
             raise UpgradeError("RoofSpanPostgreSQL service is not installed")
         if self.ops.service_status(PG_SERVICE) != "running":
@@ -263,6 +278,8 @@ class Coordinator:
         superuser = os.path.isfile(os.path.join(self.identity_dir, "pg_super.bin"))
         self.st["pg"] = {"bin_dir": bin_dir, "host": url["host"], "port": url["port"], "superuser": superuser,
                          "business_db": url["dbname"]}
+        self.ops.protect_directory(os.path.join(self.data_root, "upgrade"))   # state.json + bin (run by SYSTEM)
+        self.ops.protect_directory(os.path.join(self.data_root, "upgrade-backups"))
         self.st["backup_dir"] = os.path.join(self.data_root, "upgrade-backups", self.st["attempt_id"])
         self.ops.protect_directory(self.st["backup_dir"])
         # Prove every native primitive the service shutdown relies on works BEFORE anything is stopped.
@@ -300,9 +317,11 @@ class Coordinator:
                         "previous": {**prev_id, "product_code": prev["product_code"], "msi_source": msi}})
         if self.self_exe:
             keep = os.path.join(self.data_root, "upgrade", "bin")
-            os.makedirs(keep, exist_ok=True)
+            self.ops.protect_directory(keep)
             persistent = os.path.join(keep, "roofspan-upgrade.exe")
-            shutil.copy2(self.self_exe, persistent)
+            if os.path.exists(persistent):
+                os.remove(persistent)   # never inherit a pre-existing (possibly planted) file's owner/ACL
+            shutil.copyfile(self.self_exe, persistent)
             self.ops.register_recovery_task(persistent)
         self.store.save(self.st, "preflight ok")
 
@@ -389,7 +408,14 @@ class Coordinator:
     # -- INSTALLING / MIGRATING / HEALTH ----------------------------------------------------------------------
     def _install(self) -> None:
         log = os.path.join(self.st["backup_dir"], "install-new.log")
-        rc = self.ops.msiexec(["/i", self.st["new_msi"], "ROOFSPAN_COORDINATED=1"], log)
+        for attempt in range(4):   # 1618: another installation is in progress (nothing changed yet) -> wait, retry
+            rc = self.ops.msiexec(["/i", self.st["new_msi"], "ROOFSPAN_COORDINATED=1"], log)
+            if rc != 1618:
+                break
+            self.log.warning("msiexec 1618 (another installation in progress); retry %d", attempt + 1)
+            time.sleep(30)
+        if rc == 3010:
+            self.st["reboot_required"] = True
         if rc not in (0, 3010):
             raise UpgradeError(f"new MSI install failed (msiexec exit {rc}); see {log}")
 
@@ -447,7 +473,8 @@ class Coordinator:
             if self.ops.service_status(BROKER_SERVICE) is None:
                 raise UpgradeError(f"{BROKER_SERVICE} is not registered (on-demand update broker)")
             checks["update_broker"] = "registered"
-        self._svc("start", "RoofSpanRelayConnector")
+        if (self.st.get("services_before") or {}).get("RoofSpanRelayConnector") not in ("stopped", "not_installed") or new:
+            self._svc("start", "RoofSpanRelayConnector")
         time.sleep(15)
         if self.ops.service_status("RoofSpanRelayConnector") != "running":
             raise UpgradeError("RoofSpanRelayConnector did not stay running")
@@ -459,7 +486,7 @@ class Coordinator:
         self.st["error"] = str(err)[:2000]
         self.log.error("upgrade %s stopped before any change: %s", self.st.get("attempt_id"), self.st["error"])
         try:
-            self._start_app_services(only_previously_running=True)
+            self._start_app_services(only_stopped_by_us=True)
             prev = self.st.get("previous", {})
             self._health(prev.get("version", "") if prev.get("build_sha") != "unknown" else "", new=False)
             self.ops.remove_recovery_task()
@@ -480,7 +507,10 @@ class Coordinator:
             if manifest.get("attempt_id") != self.st["attempt_id"] or manifest.get("verified") is not True:
                 raise UpgradeError("backup manifest does not belong to this attempt; refusing to restore")
             for s in STOP_ORDER:
-                self._svc("stop", s)
+                try:
+                    self._svc("stop", s)
+                except Exception as e:  # noqa: BLE001 - msiexec /x below runs its own StopServices
+                    self.st.setdefault("warnings", []).append(f"recovery: stop {s} failed ({e}); continuing"[:300])
             prev = self.st["previous"]
             installed = self.ops.installed_product()
             if not self._step_done("remove_new") and installed and installed["version"] != prev["version"]:
@@ -490,6 +520,10 @@ class Coordinator:
                     raise UpgradeError(f"could not remove the new version (msiexec exit {rc})")
             if not self._step_done("remove_new"):
                 self._mark("remove_new")
+            # Boot-time resume (ONSTART task) can run before the auto-start RoofSpanPostgreSQL is RUNNING; a
+            # single failed connect here would end the attempt as FAILED for good. Start/wait for it via the SCM.
+            if self.ops.service_status(PG_SERVICE) != "running":
+                self._svc("start", PG_SERVICE)
             with self._pg() as pg:
                 for d in self.st["databases"]:
                     step = f"restore_db:{d['name']}"
@@ -502,7 +536,17 @@ class Coordinator:
                 self._mark("restore_files")
             installed = self.ops.installed_product()
             if not installed or installed["version"] != prev["version"]:
-                rc = self.ops.msiexec(["/i", prev["msi"]], os.path.join(self.st["backup_dir"], "reinstall-previous.log"))
+                # ROOFSPAN_COORDINATED=1 (honoured by 0.4.8 too): the MSI must not start the services itself
+                # (Wait="yes" -> a failed start = error 1920 -> the reinstall rolls back, leaving NO product)
+                # nor launch the desktop shell (as SYSTEM in session 0 on boot resume). The coordinator starts
+                # only what ran before the upgrade, with a recorded result, right below.
+                # Prefer the original cached package (keeps Windows Installer's registered source for later
+                # repairs) when it is byte-identical to the verified copy; else the verified copy.
+                src = prev.get("msi_source")
+                source = src if src and os.path.isfile(src) and sha256_file(src) == prev.get("msi_sha256") else prev["msi"]
+                self.st["reinstall_source"] = source
+                rc = self.ops.msiexec(["/i", source, "ROOFSPAN_COORDINATED=1"],
+                                      os.path.join(self.st["backup_dir"], "reinstall-previous.log"))
                 if rc not in (0, 3010):
                     raise UpgradeError(f"could not reinstall the previous version (msiexec exit {rc})")
             self._start_app_services(only_previously_running=True)

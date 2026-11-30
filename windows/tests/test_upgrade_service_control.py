@@ -465,3 +465,20 @@ def test_service_preflight_reports_broken_primitives():
     scm, ops = _preflight_ops(Clock())
     del scm.s["RoofSpanUpdateService"]
     assert "RoofSpanUpdateService: not installed" in ops.service_preflight()["problems"]
+
+
+def test_upgrade_folders_get_admin_owner_and_protected_dacl_not_icacls_grant():
+    src = (WINDOWS / "upgrade" / "winops.py").read_text()
+    body = src[src.index("def protect_directory"):src.index("def owner_trusted")]
+    assert "SetNamedSecurityInfo" in body and "PROTECTED_DACL_SECURITY_INFORMATION" in body and "S-1-5-32-544" in body
+    assert '_run(["icacls"' not in body
+    assert 'PROTECTED_SDDL = "D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"' in src
+    co = (WINDOWS / "upgrade" / "coordinator.py").read_text()
+    assert 'protect_directory(os.path.join(self.data_root, "upgrade"))' in co and "os.remove(persistent)" in co
+    assert "owner_trusted(self.store.path)" in co
+
+
+def test_terminate_enables_sedebug_only_around_the_call():
+    src = (WINDOWS / "upgrade" / "svcctl.py").read_text()
+    body = src[src.index("    def terminate(self, pid: int)"):src.index("    def _terminate(self, pid: int)")]
+    assert "SE_DEBUG_NAME" in body and "finally:" in body and "[(luid, 0)]" in body

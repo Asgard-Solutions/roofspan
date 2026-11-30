@@ -264,6 +264,8 @@ def main(argv=None) -> int:
     if args.cmd == "resume":
         return EXIT.get(co.resume(), 2)
     state = co.run(args.msi, build_identity.VERSION, args.previous_msi or None)
+    if state == "COMPLETE" and co.st.get("reboot_required"):
+        return 3010   # Burn's default ExePackage handling: success, schedule a reboot (files were in use)
     return EXIT.get(state, 2)
 
 

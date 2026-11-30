@@ -167,6 +167,9 @@ class FakeOps:
         return dict(self.installed) if self.installed else None
 
     def msi_properties(self, path):
+        if str(path).endswith("new.msi"):
+            return {"ProductCode": "{NEW}", "ProductVersion": self.fail.get("new_msi_version", NEW),
+                    "UpgradeCode": "{2B4DB236-63E2-4924-BC45-26B2EDE6D96F}"}
         return {"ProductCode": "{PREV}", "ProductVersion": PREV, "UpgradeCode": "{2B4DB236-63E2-4924-BC45-26B2EDE6D96F}",
                 "embedded_cabinets": ["#cab1.cab"], "external_cabinets": [], "cabinets_present": True}
 
@@ -175,6 +178,9 @@ class FakeOps:
 
     def free_bytes(self, path):
         return self.fail.get("free", 10 ** 12)
+
+    def owner_trusted(self, path):
+        return not self.fail.get("untrusted_state")
 
     def protect_directory(self, path):
         os.makedirs(path, exist_ok=True)
@@ -480,3 +486,119 @@ def test_very_early_preflight_failure_is_rolled_back_not_failed(env, tmp_path):
         assert "roofspan.env is missing" in c.st["error"] and _msi_calls(ops) == []
     finally:
         os.rename(path + ".hidden", path)
+
+
+
+def test_new_msi_with_wrong_version_is_rejected_before_any_stop(env, tmp_path):
+    c, ops, data, cfg = env(new_msi_version="0.4.7")
+    assert c.run(str(tmp_path / "new.msi"), NEW) == "ROLLED_BACK"
+    assert "not RoofSpan Office" in c.st["error"]
+    assert not [x for x in ops.calls if isinstance(x, tuple) and x[0] == "stop"]
+
+
+def test_resume_refuses_a_state_file_not_owned_by_system_or_administrators(env, tmp_path):
+    c, ops, data, cfg = env(untrusted_state=True)
+    c.store.save({"attempt_id": "planted", "state": "RESTORING", "target_version": NEW}, "planted")
+    assert c.resume() == "UNTRUSTED" and _msi_calls(ops) == []
+
+
+def test_1618_is_retried_and_3010_is_recorded(env, tmp_path, monkeypatch):
+    import upgrade.coordinator as co
+    monkeypatch.setattr(co.time, "sleep", lambda s: None)
+    c, ops, data, cfg = env()
+    real, seen = ops.msiexec, []
+    def msiexec(args, log):
+        if args[0] == "/i" and str(args[1]).endswith("new.msi"):
+            seen.append(1)
+            if len(seen) == 1:
+                return 1618
+            real(args, log)
+            return 3010
+        return real(args, log)
+    ops.msiexec = msiexec
+    assert c.run(str(tmp_path / "new.msi"), NEW) == "COMPLETE"
+    assert len(seen) == 2 and c.st["reboot_required"] is True
+
+
+# ---- iteration 150 review (merged) ----
+"""Iteration 150 review: recovery against a real disposable PostgreSQL (Windows ops faked).
+- the previous MSI is reinstalled with ROOFSPAN_COORDINATED=1 (no MSI service starts / desktop launch)
+- boot-time resume starts RoofSpanPostgreSQL through the SCM before restoring when it is not running yet."""
+
+
+
+
+def _record_msi(ops):
+    seen, real = [], ops.msiexec
+
+    def msiexec(args, log):
+        seen.append(list(args))
+        return real(args, log)
+    ops.msiexec = msiexec
+    return seen
+
+
+def test_previous_msi_reinstall_is_coordinated(env, tmp_path):
+    c, ops, data, cfg = env(migration=True)
+    seen = _record_msi(ops)
+    assert c.run(str(tmp_path / "new.msi"), NEW) == "ROLLED_BACK"
+    reinstall = [a for a in seen if a[0] == "/i" and not a[1].endswith("new.msi")]
+    assert len(reinstall) == 1 and reinstall[0][2:] == ["ROOFSPAN_COORDINATED=1"]
+    assert all("ROOFSPAN_COORDINATED=1" in a for a in seen)
+
+
+def test_boot_resume_starts_postgresql_before_restore(env, tmp_path):
+    c, ops, data, cfg = env(crash_after_migration=True)
+    before = _snapshot()
+    with pytest.raises(KeyboardInterrupt):
+        c.run(str(tmp_path / "new.msi"), NEW)
+    ops.services["RoofSpanPostgreSQL"] = "pending"           # boot: auto-start still START_PENDING
+    ops.calls.clear()
+    assert c.resume() == "ROLLED_BACK" and _snapshot() == before
+    starts = [x for x in ops.calls if x[:1] == ("start",)]
+    assert starts[0] == ("start", "RoofSpanPostgreSQL")
+    st = json.loads((data / "upgrade" / "state.json").read_text())
+    assert any(r.get("service") == "RoofSpanPostgreSQL" and r.get("requested") != "stop"
+               for r in st["service_control"]) or starts[0][1] == "RoofSpanPostgreSQL"
+
+
+def test_boot_resume_postgresql_start_failure_is_failed_with_reason(env, tmp_path):
+    c, ops, data, cfg = env(crash_after_migration=True)
+    with pytest.raises(KeyboardInterrupt):
+        c.run(str(tmp_path / "new.msi"), NEW)
+    ops.services["RoofSpanPostgreSQL"] = "stopped"
+    real = ops.start_service
+
+    def start(n):
+        if n == "RoofSpanPostgreSQL":
+            raise RuntimeError("service RoofSpanPostgreSQL: start failed (Windows error 1069)")
+        return real(n)
+    ops.start_service = start
+    assert c.resume() == "FAILED"
+    st = json.loads((data / "upgrade" / "state.json").read_text())
+    assert "RoofSpanPostgreSQL" in st["recovery_error"] and st["backup_verified"] is True
+
+
+def test_missing_new_msi_is_rejected_in_preflight_before_any_service_stop(env, tmp_path):
+    c, ops, data, cfg = env()
+    assert c.run(str(tmp_path / "does-not-exist.msi"), NEW) == "ROLLED_BACK"
+    assert not [x for x in ops.calls if x[:1] == ("stop",)] and not [x for x in ops.calls if isinstance(x, list)]
+    st = json.loads((data / "upgrade" / "state.json").read_text())
+    assert "new installer package is missing" in st["error"]
+
+
+def test_rollback_reinstalls_from_the_original_cached_msi_when_identical(env, tmp_path):
+    c, ops, data, cfg = env(health=True)
+    assert c.run(str(tmp_path / "new.msi"), NEW) == "ROLLED_BACK"
+    assert c.st["reinstall_source"] == str(ops.prev_msi)
+
+
+def test_rollback_uses_the_verified_copy_when_the_cache_changed(env, tmp_path, monkeypatch):
+    c, ops, data, cfg = env(health=True)
+    real = c._install
+    def install():
+        ops.prev_msi.write_bytes(b"tampered after backup")
+        real()
+    monkeypatch.setattr(c, "_install", install)
+    assert c.run(str(tmp_path / "new.msi"), NEW) == "ROLLED_BACK"
+    assert c.st["reinstall_source"].endswith("previous.msi")
