@@ -55,10 +55,17 @@ def _load():
         "MsiRecordGetStringW": [H, wintypes.UINT, wintypes.LPWSTR, P(wintypes.DWORD)],
         "MsiViewClose": [H],
         "MsiCloseHandle": [H],
+        "MsiRecordGetInteger": [H, wintypes.UINT],
+        "MsiCreateRecord": [wintypes.UINT],
+        "MsiRecordSetInteger": [H, wintypes.UINT, ctypes.c_int],
+        "MsiRecordSetStringW": [H, wintypes.UINT, wintypes.LPCWSTR],
+        "MsiDatabaseCommit": [H],
     }
     for name, args in sig.items():
         fn = getattr(dll, name)
         fn.argtypes, fn.restype = args, wintypes.UINT
+    dll.MsiRecordGetInteger.restype = ctypes.c_int
+    dll.MsiCreateRecord.restype = H
     return dll
 
 
@@ -140,4 +147,71 @@ class Msi:
         finally:
             self._close(rec)
             self._close(view)
+            self._close(db)
+
+    def _exec(self, db, sql: str, params: list | None = None, rows: bool = False) -> list:
+        H = ctypes.c_ulong
+        view, rec, arg = H(0), H(0), H(0)
+        try:
+            rc = self.dll.MsiDatabaseOpenViewW(db, sql, ctypes.byref(view))
+            if rc != ERROR_SUCCESS:
+                raise MsiError("MsiDatabaseOpenViewW", f"preparing '{sql}'", rc)
+            if params:
+                arg = H(self.dll.MsiCreateRecord(len(params)))
+                for i, v in enumerate(params, 1):
+                    rc = (self.dll.MsiRecordSetInteger(arg, i, v) if isinstance(v, int)
+                          else self.dll.MsiRecordSetStringW(arg, i, v))
+                    if rc != ERROR_SUCCESS:
+                        raise MsiError("MsiRecordSet", f"binding parameter {i} of '{sql}'", rc)
+            rc = self.dll.MsiViewExecute(view, arg)
+            if rc != ERROR_SUCCESS:
+                raise MsiError("MsiViewExecute", f"running '{sql}'", rc)
+            out = []
+            while rows:
+                rc = self.dll.MsiViewFetch(view, ctypes.byref(rec))
+                if rc == ERROR_NO_MORE_ITEMS:
+                    break
+                if rc != ERROR_SUCCESS:
+                    raise MsiError("MsiViewFetch", f"reading '{sql}'", rc)
+                try:
+                    out.append((self._string("MsiRecordGetStringW", f"reading a '{sql}' row",
+                                             lambda b, n: self.dll.MsiRecordGetStringW(rec, 1, b, n)),
+                                self.dll.MsiRecordGetInteger(rec, 2)))
+                finally:
+                    self._close(rec)
+                    rec = H(0)
+            self.dll.MsiViewClose(view)
+            return out
+        finally:
+            self._close(rec)
+            self._close(arg)
+            self._close(view)
+
+    def make_quiet_copy(self, db_path: str) -> dict:
+        """Edit (in place) a private COPY of a previous-version MSI so that installing it neither starts the
+        RoofSpan services (ServiceControl install-start bit, msidbServiceControlEventStart = 1) nor launches the
+        desktop shell (LaunchFirstRun). Releases before 0.5.0 ignore ROOFSPAN_COORDINATED; their reinstall would
+        otherwise start services with Wait="yes", and one slow start (error 1920) rolls the whole reinstall
+        back, leaving NO RoofSpan Office installed. The coordinator starts the services itself afterwards."""
+        H = ctypes.c_ulong
+        db = H(0)
+        try:
+            rc = self.dll.MsiOpenDatabaseW(db_path, ctypes.c_void_p(1), ctypes.byref(db))   # MSIDBOPEN_TRANSACT
+            if rc != ERROR_SUCCESS:
+                raise MsiError("MsiOpenDatabaseW", f"opening {db_path} for update", rc)
+            changed = []
+            for name, event in self._exec(db, "SELECT `ServiceControl`, `Event` FROM `ServiceControl`", rows=True):
+                if event & 1:
+                    self._exec(db, "UPDATE `ServiceControl` SET `Event` = ? WHERE `ServiceControl` = ?",
+                               [event & ~1, name])
+                    changed.append(name)
+            launch = [a for a, _ in self._exec(db, "SELECT `Action`, `Sequence` FROM `InstallExecuteSequence` "
+                                                   "WHERE `Action` = 'LaunchFirstRun'", rows=True)]
+            if launch:
+                self._exec(db, "UPDATE `InstallExecuteSequence` SET `Condition` = '0' WHERE `Action` = 'LaunchFirstRun'")
+            rc = self.dll.MsiDatabaseCommit(db)
+            if rc != ERROR_SUCCESS:
+                raise MsiError("MsiDatabaseCommit", f"saving {db_path}", rc)
+            return {"service_starts_removed": changed, "first_run_launch_disabled": bool(launch)}
+        finally:
             self._close(db)

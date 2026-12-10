@@ -119,6 +119,12 @@ class Coordinator:
     # -- services ---------------------------------------------------------------------------------------
     def _svc(self, op: str, name: str) -> dict:
         """One recorded service control. Failures keep their native diagnostic record in state.json."""
+        if op == "stop" and self.st.get("state") in ("BACKING_UP", "PREFLIGHT") \
+                and name not in self.st.get("services_before", {}):
+            # Persist the pre-upgrade state BEFORE stopping, so a crash mid-stop still restarts the service.
+            pre = self.ops.service_status(name)
+            self.st.setdefault("services_before", {})[name] = pre or "not_installed"
+            self.store.save(self.st, f"{name} was {pre or 'not_installed'} before the upgrade")
         try:
             rec = (self.ops.stop_service if op == "stop" else self.ops.start_service)(name) or {"service": name, "requested": op}
         except Exception as e:
@@ -620,15 +626,8 @@ class Coordinator:
                     self._svc("stop", s)
                 except Exception as e:  # noqa: BLE001 - msiexec /x below runs its own StopServices
                     self.st.setdefault("warnings", []).append(f"recovery: stop {s} failed ({e}); continuing"[:300])
-            prev = self.st["previous"]
-            installed = self.ops.installed_product()
-            if not self._step_done("remove_new") and installed and installed["version"] != prev["version"]:
-                rc = self.ops.msiexec(["/x", installed["product_code"], "ROOFSPAN_COORDINATED=1"],
-                                      os.path.join(self.st["backup_dir"], "uninstall-new.log"))
-                if rc not in (0, 3010, 1605):
-                    raise UpgradeError(f"could not remove the new version (msiexec exit {rc})")
-            if not self._step_done("remove_new"):
-                self._mark("remove_new")
+            # Restore the databases BEFORE removing the new version: if a restore fails, Office stays
+            # installed (services stopped, verified backup kept) instead of leaving no product at all.
             # Boot-time resume (ONSTART task) can run before the auto-start RoofSpanPostgreSQL is RUNNING; a
             # single failed connect here would end the attempt as FAILED for good. Start/wait for it via the SCM.
             if self.ops.service_status(PG_SERVICE) != "running":
@@ -639,16 +638,24 @@ class Coordinator:
                     if not self._step_done(step):
                         self._restore_db(pg, d)
                         self._mark(step)
+            prev = self.st["previous"]
+            installed = self.ops.installed_product()
+            if not self._step_done("remove_new") and installed and installed["version"] != prev["version"]:
+                rc = self.ops.msiexec(["/x", installed["product_code"], "ROOFSPAN_COORDINATED=1"],
+                                      os.path.join(self.st["backup_dir"], "uninstall-new.log"))
+                if rc not in (0, 3010, 1605):
+                    raise UpgradeError(f"could not remove the new version (msiexec exit {rc})")
+            if not self._step_done("remove_new"):
+                self._mark("remove_new")
             if not self._step_done("restore_files"):
                 for f in self.st["files"]:
                     self._restore_file(f)
                 self._mark("restore_files")
             installed = self.ops.installed_product()
             if not installed or installed["version"] != prev["version"]:
-                # ROOFSPAN_COORDINATED=1 (honoured by 0.4.8 too): the MSI must not start the services itself
-                # (Wait="yes" -> a failed start = error 1920 -> the reinstall rolls back, leaving NO product)
-                # nor launch the desktop shell (as SYSTEM in session 0 on boot resume). The coordinator starts
-                # only what ran before the upgrade, with a recorded result, right below.
+                # The MSI must not start the services itself (Wait="yes" -> a failed start = error 1920 -> the
+                # reinstall rolls back, leaving NO product) nor launch the desktop shell (as SYSTEM in session 0
+                # on boot resume). The coordinator starts only what ran before the upgrade, right below.
                 # Prefer the original cached package (keeps Windows Installer's registered source for later
                 # repairs) when it is byte-identical to the verified copy; else the verified copy.
                 src = prev.get("msi_source")
@@ -656,11 +663,28 @@ class Coordinator:
                 cache = os.path.normcase(os.path.join(pd, "Package Cache")) if pd else None
                 source = src if src and cache and os.path.normcase(os.path.abspath(src)).startswith(cache + os.sep) \
                     and os.path.isfile(src) and sha256_file(src) == prev.get("msi_sha256") else prev["msi"]
-                self.st["reinstall_source"] = source
-                rc = self.ops.msiexec(["/i", source, "ROOFSPAN_COORDINATED=1"],
-                                      os.path.join(self.st["backup_dir"], "reinstall-previous.log"))
-                if rc not in (0, 3010):
-                    raise UpgradeError(f"could not reinstall the previous version (msiexec exit {rc})")
+                # Releases before 0.5.0 ignore ROOFSPAN_COORDINATED and would start the services (Wait="yes") and
+                # the desktop shell during the reinstall; a single slow start rolls the reinstall back and leaves NO
+                # product. Install a private copy with those two steps switched off; fall back to the package
+                # itself only if that copy cannot be made or fails.
+                quiet = os.path.join(self.st["backup_dir"], "previous-quiet.msi")
+                attempts = []
+                try:
+                    self.st["reinstall_quiet"] = self.ops.msi_quiet_copy(source, quiet)
+                    attempts.append(quiet)
+                except Exception as e:  # noqa: BLE001
+                    self.st.setdefault("warnings", []).append(f"recovery: quiet copy failed ({e})"[:300])
+                attempts.append(source)
+                rcs = []
+                for i, pkg in enumerate(attempts):
+                    self.st["reinstall_source"] = pkg
+                    rc = self.ops.msiexec(["/i", pkg, "ROOFSPAN_COORDINATED=1"],
+                                          os.path.join(self.st["backup_dir"], f"reinstall-previous-{i + 1}.log"))
+                    rcs.append(rc)
+                    if rc in (0, 3010):
+                        break
+                else:
+                    raise UpgradeError(f"could not reinstall the previous version (msiexec exits {rcs})")
             self._start_app_services(only_previously_running=True)
             # Builds before the immutable build identity may report a stale config version; only compare
             # the reported version when the previous build exposed --build-info.

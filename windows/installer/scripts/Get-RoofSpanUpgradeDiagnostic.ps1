@@ -113,6 +113,33 @@ if ($report.installed_products.Count -eq 1) {
 elseif (-not $report.errors.Count) { $report.errors += "RoofSpan Office is not installed" }
 $report.ready_for_upgrade = [bool]($report.installed_products.Count -eq 1 -and $report.previous_msi.selected)
 
+# Last transactional upgrade attempt (read-only; the folder is Administrators-only, so run this elevated).
+$upgradeDir = Join-Path $env:ProgramData "RoofSpan\upgrade"
+$report.last_upgrade = $null
+try {
+  $stateFile = Join-Path $upgradeDir "state.json"
+  if (Test-Path -LiteralPath $stateFile) {
+    $st = Get-Content -LiteralPath $stateFile -Raw | ConvertFrom-Json
+    $last = [ordered]@{ attempt_id = $st.attempt_id; state = $st.state; target_version = $st.target_version
+      error = $st.error; recovery_error = $st.recovery_error; warnings = $st.warnings
+      reinstall_source = $st.reinstall_source; backup_dir = $st.backup_dir; installer_log_errors = @(); journal_tail = @() }
+    $journal = Join-Path $upgradeDir "journal.log"
+    if (Test-Path -LiteralPath $journal) { $last.journal_tail = @(Get-Content -LiteralPath $journal -Tail 40) }
+    if ($st.backup_dir -and (Test-Path -LiteralPath $st.backup_dir)) {
+      foreach ($log in Get-ChildItem -LiteralPath $st.backup_dir -Filter *.log -File) {
+        $hits = @(Select-String -LiteralPath $log.FullName -Pattern 'Error 1\d{3}\.|Return value 3|Product: .* -- ' |
+                  Select-Object -First 15 | ForEach-Object { $_.Line.Trim() })
+        $last.installer_log_errors += [ordered]@{ log = $log.Name; lines = $hits }
+      }
+    }
+    $report.last_upgrade = $last
+    if ($st.state -eq "FAILED" -and $report.installed_products.Count -eq 0) {
+      $report.errors += "the last upgrade ($($st.attempt_id)) FAILED and RoofSpan Office is not installed; the verified backup is kept at $($st.backup_dir). Do not reinstall or delete anything yet: send this report to RoofSpan support."
+    }
+  }
+} catch { $report.errors += "last upgrade state: $($_.Exception.Message)" }
+
+
 $json = $report | ConvertTo-Json -Depth 6
 $json
 if ($OutFile) {

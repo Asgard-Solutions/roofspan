@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import ntpath
 import os
+import shutil
 import subprocess
 import urllib.request
 
@@ -111,6 +112,10 @@ class WinOps:
     def msiexec(self, args: list, log_path: str) -> int:
         p = _run(["msiexec.exe"] + args + ["/qn", "/norestart", "/l*v", log_path], timeout=3600)
         return p.returncode
+
+    def msi_quiet_copy(self, src: str, dst: str) -> dict:
+        shutil.copyfile(src, dst)
+        return self._msi().make_quiet_copy(dst)
 
     def _msi(self):
         from .msiapi import Msi

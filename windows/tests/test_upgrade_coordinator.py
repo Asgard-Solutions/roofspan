@@ -160,8 +160,17 @@ class FakeOps:
         elif args[0] == "/x":
             self.installed = None
         elif args[0] == "/i":
+            if self.fail.get("quiet_reinstall_fails") and str(args[1]).endswith("previous-quiet.msi"):
+                return 1603
             self.installed = {"product_code": "{PREV}", "version": PREV}
         return 0
+
+    def msi_quiet_copy(self, src, dst):
+        if self.fail.get("quiet_copy_fails"):
+            raise RuntimeError("MsiOpenDatabaseW failed")
+        self.quiet_from = src
+        shutil.copyfile(src, dst)
+        return {"service_starts_removed": ["CtlBackend"], "first_run_launch_disabled": True}
 
     def installed_product(self):
         return dict(self.installed) if self.installed else None
@@ -593,7 +602,7 @@ def test_rollback_reinstalls_from_the_original_cached_msi_when_identical(env, tm
     c, ops, data, cfg = env(health=True)
     monkeypatch.setenv("ProgramData", str(ops.prev_msi.parent.parent))
     assert c.run(str(tmp_path / "new.msi"), NEW) == "ROLLED_BACK"
-    assert c.st["reinstall_source"] == str(ops.prev_msi)
+    assert ops.quiet_from == str(ops.prev_msi) and c.st["reinstall_source"].endswith("previous-quiet.msi")
 
 
 def test_rollback_uses_the_verified_copy_when_the_cache_changed(env, tmp_path, monkeypatch):
@@ -604,11 +613,51 @@ def test_rollback_uses_the_verified_copy_when_the_cache_changed(env, tmp_path, m
         real()
     monkeypatch.setattr(c, "_install", install)
     assert c.run(str(tmp_path / "new.msi"), NEW) == "ROLLED_BACK"
-    assert c.st["reinstall_source"].endswith("previous.msi")
+    assert ops.quiet_from.endswith("previous.msi")
 
 
 def test_rollback_never_reinstalls_from_a_source_outside_the_package_cache(env, tmp_path, monkeypatch):
     c, ops, data, cfg = env(health=True)
     monkeypatch.setenv("ProgramData", str(tmp_path / "elsewhere"))
     assert c.run(str(tmp_path / "new.msi"), NEW) == "ROLLED_BACK"
-    assert c.st["reinstall_source"] == c.st["previous"]["msi"]
+    assert ops.quiet_from == c.st["previous"]["msi"]
+
+
+def test_rollback_reinstalls_previous_version_without_its_own_service_start(env, tmp_path):
+    # 0.4.8 ignores ROOFSPAN_COORDINATED: its reinstall must come from the quiet copy (no service start / shell)
+    c, ops, data, cfg = env(health=True)
+    assert c.run(str(tmp_path / "new.msi"), NEW) == "ROLLED_BACK"
+    assert c.st["reinstall_quiet"]["service_starts_removed"] and ops.installed["version"] == PREV
+    reinstalls = [a for a in ops.calls if a[0] == "/i" and not str(a[1]).endswith("new.msi")]
+    assert len(reinstalls) == 1 and str(reinstalls[0][1]).endswith("previous-quiet.msi")
+
+
+@pytest.mark.parametrize("flag", ["quiet_copy_fails", "quiet_reinstall_fails"])
+def test_rollback_falls_back_to_the_original_package_when_the_quiet_copy_fails(env, tmp_path, flag):
+    c, ops, data, cfg = env(health=True, **{flag: True})
+    assert c.run(str(tmp_path / "new.msi"), NEW) == "ROLLED_BACK", flag
+    assert ops.installed["version"] == PREV and not c.st["reinstall_source"].endswith("previous-quiet.msi")
+
+
+def test_failed_database_restore_keeps_the_new_version_installed(env, tmp_path, monkeypatch):
+    c, ops, data, cfg = env(health=True)
+
+    def boom(pg, d):
+        raise co.UpgradeError("restore failed")
+    monkeypatch.setattr(c, "_restore_db", boom)
+    assert c.run(str(tmp_path / "new.msi"), NEW) == "FAILED"
+    assert ops.installed and ops.installed["version"] == NEW   # never left with no Office at all
+    assert not any(a[0] == "/x" for a in ops.calls)
+
+
+def test_service_state_is_saved_before_each_stop(env, tmp_path, monkeypatch):
+    c, ops, data, cfg = env()
+    seen = {}
+    real = ops.stop_service
+
+    def stop(name):
+        seen[name] = dict(c.store.load().get("services_before") or {}).get(name)
+        return real(name)
+    monkeypatch.setattr(ops, "stop_service", stop)
+    assert c.run(str(tmp_path / "new.msi"), NEW) == "COMPLETE"
+    assert seen and all(v == "running" for v in seen.values()), seen

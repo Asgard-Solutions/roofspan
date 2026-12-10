@@ -1,5 +1,21 @@
 # RoofSpan Changelog
 
+## 2026-12-10 — P0: a failed upgrade could leave no RoofSpan Office installed (reported: "update deletes the desktop icon")
+- **User evidence:** after the update, Office was not in Apps or the Start menu, and its Program Files folder was gone. The logs were not supplied yet.
+- **Confirmed defect:** on rollback, the coordinator removes 0.5.0, restores the data, then reinstalls 0.4.8 with `ROOFSPAN_COORDINATED=1`.
+  - The 0.4.8 MSI ignores that property: it has an unconditional ServiceControl `Start="install" Wait="yes"` and a `LaunchFirstRun` step.
+  - One service start that failed or was slow (error 1920), or a shell launch failure, rolled the reinstall back, leaving the machine with no product (state FAILED).
+  - The code comment claiming that 0.4.8 honoured the property was wrong.
+- **Fix:**
+  - The previous version is reinstalled from a private quiet copy of its MSI (`msiapi.make_quiet_copy` via native msi.dll: install-start bit cleared, LaunchFirstRun disabled), with the unmodified package as fallback. The coordinator starts the services itself.
+  - The diagnostic now reports the last attempt and the installer-log errors.
+- **Review follow-ups:**
+  - Recovery now restores the databases BEFORE it removes 0.5.0. A failed restore therefore leaves Office installed with the verified backup kept, instead of leaving no product.
+  - Each service's pre-upgrade state is saved before it is stopped.
+- **Open review items** (iteration_1 report): authenticity of the previous MSI; the broker/MSI wait during automatic updates; the manifest minimum version equal to the new version; no lock between run and resume; the 3010 path; the restart-policy suspend being best-effort; the coordinator not being signed; the staged key-rotation check.
+- **Still unknown:** what made this attempt roll back. This needs state.json, journal.log and the logs in the backup folder, from the diagnostic.
+- **Tests:** Windows suite 474 passed / 131 skipped. Coordinator tests pass 32/32 against PostgreSQL. A new fake msi.dll test covers the quiet copy. NOT verified on Windows.
+
 ## 2026-12-01 — P0 process-exit verification + end-to-end upgrade review (no version change)
 - **Root cause (field build 6609eb7, attempt 20261130211930005b):**
   - All three stops succeeded; the Backend reached STOPPED in 17 s with exit codes 0.
