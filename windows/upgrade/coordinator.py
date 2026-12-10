@@ -656,11 +656,28 @@ class Coordinator:
                 cache = os.path.normcase(os.path.join(pd, "Package Cache")) if pd else None
                 source = src if src and cache and os.path.normcase(os.path.abspath(src)).startswith(cache + os.sep) \
                     and os.path.isfile(src) and sha256_file(src) == prev.get("msi_sha256") else prev["msi"]
-                self.st["reinstall_source"] = source
-                rc = self.ops.msiexec(["/i", source, "ROOFSPAN_COORDINATED=1"],
-                                      os.path.join(self.st["backup_dir"], "reinstall-previous.log"))
-                if rc not in (0, 3010):
-                    raise UpgradeError(f"could not reinstall the previous version (msiexec exit {rc})")
+                # Releases before 0.5.0 ignore ROOFSPAN_COORDINATED and would start the services (Wait="yes") and
+                # the desktop shell during the reinstall; a single slow start rolls the reinstall back and leaves NO
+                # product. Install a private copy with those two steps switched off; fall back to the package
+                # itself only if that copy cannot be made or fails.
+                quiet = os.path.join(self.st["backup_dir"], "previous-quiet.msi")
+                attempts = []
+                try:
+                    self.st["reinstall_quiet"] = self.ops.msi_quiet_copy(source, quiet)
+                    attempts.append(quiet)
+                except Exception as e:  # noqa: BLE001
+                    self.st.setdefault("warnings", []).append(f"recovery: quiet copy failed ({e})"[:300])
+                attempts.append(source)
+                rcs = []
+                for i, pkg in enumerate(attempts):
+                    self.st["reinstall_source"] = pkg
+                    rc = self.ops.msiexec(["/i", pkg, "ROOFSPAN_COORDINATED=1"],
+                                          os.path.join(self.st["backup_dir"], f"reinstall-previous-{i + 1}.log"))
+                    rcs.append(rc)
+                    if rc in (0, 3010):
+                        break
+                else:
+                    raise UpgradeError(f"could not reinstall the previous version (msiexec exits {rcs})")
             self._start_app_services(only_previously_running=True)
             # Builds before the immutable build identity may report a stale config version; only compare
             # the reported version when the previous build exposed --build-info.
