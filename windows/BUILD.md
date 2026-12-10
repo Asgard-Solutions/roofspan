@@ -397,7 +397,15 @@ start time. This fixture is not a release artifact; consult the CI result for th
     - The new MSI's ProductVersion and UpgradeCode are checked in preflight.
     - `msiexec` exit 1618 (another installation in progress) is retried.
     - Exit 3010 is passed back to Burn as "reboot required".
-    - Rollback reinstalls 0.4.8 from the original cached MSI when it is byte-identical to the backup copy, with `ROOFSPAN_COORDINATED=1`.
+    - Rollback reinstalls 0.4.8 from a private "quiet" copy of the previous MSI. Releases before 0.5.0 ignore `ROOFSPAN_COORDINATED`: their MSI starts the services with `Wait="yes"` and launches the shell, and one slow start (error 1920) undid the whole reinstall, leaving no RoofSpan Office.
+      - The copy is made from the original Package Cache MSI when it is byte-identical to the backup, otherwise from the verified backup copy. In it, the ServiceControl install-start bit is cleared and `LaunchFirstRun` is disabled.
+      - If that copy cannot be made or fails to install, the unmodified package is tried next.
+      - Logs: `reinstall-previous-1.log` and `reinstall-previous-2.log` in the attempt's backup folder.
+  - **Diagnostic:** `Get-RoofSpanUpgradeDiagnostic.ps1`, run as Administrator, now also reports:
+    - the last attempt's state and errors;
+    - the end of the journal;
+    - the error lines from each installer log;
+    - a clear warning when the upgrade FAILED and Office is no longer installed.
   - **If any stop fails:** the MSI is not installed, migrations do not run, the previous services are started again and checked, and the state is `ROLLED_BACK`, with the native error kept.
 - **Read-only diagnostic (customer machines; no Python, Git, repository or D: drive):**
   ```powershell

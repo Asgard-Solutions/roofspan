@@ -637,3 +637,27 @@ def test_rollback_falls_back_to_the_original_package_when_the_quiet_copy_fails(e
     c, ops, data, cfg = env(health=True, **{flag: True})
     assert c.run(str(tmp_path / "new.msi"), NEW) == "ROLLED_BACK", flag
     assert ops.installed["version"] == PREV and not c.st["reinstall_source"].endswith("previous-quiet.msi")
+
+
+def test_failed_database_restore_keeps_the_new_version_installed(env, tmp_path, monkeypatch):
+    c, ops, data, cfg = env(health=True)
+
+    def boom(pg, d):
+        raise co.UpgradeError("restore failed")
+    monkeypatch.setattr(c, "_restore_db", boom)
+    assert c.run(str(tmp_path / "new.msi"), NEW) == "FAILED"
+    assert ops.installed and ops.installed["version"] == NEW   # never left with no Office at all
+    assert not any(a[0] == "/x" for a in ops.calls)
+
+
+def test_service_state_is_saved_before_each_stop(env, tmp_path, monkeypatch):
+    c, ops, data, cfg = env()
+    seen = {}
+    real = ops.stop_service
+
+    def stop(name):
+        seen[name] = dict(c.store.load().get("services_before") or {}).get(name)
+        return real(name)
+    monkeypatch.setattr(ops, "stop_service", stop)
+    assert c.run(str(tmp_path / "new.msi"), NEW) == "COMPLETE"
+    assert seen and all(v == "running" for v in seen.values()), seen
